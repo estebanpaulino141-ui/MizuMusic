@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -94,6 +95,42 @@ async def ask_gemini(user_id: int, question: str) -> str:
 @bot.event
 async def on_ready() -> None:
     log.info('MizuMusic está conectado como %s', bot.user)
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot:
+        return
+
+    # Keep normal commands such as !hola and !pregunta working.
+    await bot.process_commands(message)
+
+    if message.content.startswith(PREFIX):
+        return
+
+    # Wake words: Mizu, MizuMusic, música, music, or standalone M.
+    wake_pattern = r'(?i)\\b(?:mizumusic|mizu|música|musica|music|m)\\b'
+    if not re.search(wake_pattern, message.content):
+        return
+
+    question = re.sub(wake_pattern, '', message.content).strip(' ,.!?¿¡:')
+    if not question:
+        question = '¡Hola! Me has llamado. ¿En qué puedo ayudarte?'
+
+    if len(question) > 4000:
+        await message.reply('Tu mensaje es demasiado largo. Envíamelo en menos de 4000 caracteres.')
+        return
+
+    async with message.channel.typing():
+        try:
+            answer = await ask_gemini(message.author.id, question)
+        except Exception:
+            log.exception('Error procesando una llamada por palabra clave.')
+            await message.reply('No pude responder ahora mismo. Inténtalo de nuevo en un momento.')
+            return
+
+    for start in range(0, len(answer), 1900):
+        await message.reply(answer[start:start + 1900] if start == 0 else answer[start:start + 1900])
+
 
 @bot.command(name='hola')
 async def hola(ctx: commands.Context) -> None:
