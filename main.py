@@ -170,12 +170,12 @@ async def on_message(message: discord.Message) -> None:
         question = '¡Hola! Me has llamado. ¿En qué puedo ayudarte?'
 
     music_intent = re.search(
-        r"(?i)\\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|la canción|la cancion|el tema|la de)\\b",
+        r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|la canción|la cancion|el tema|la de)\b",
         question
     )
     if music_intent:
         music_query = re.sub(
-            r"(?i)\\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|música|musica|canción|cancion|tema|la de)\\b",
+            r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|música|musica|canción|cancion|tema|la de)\b",
             " ",
             question
         ).strip(" ,.!?¿¡:")
