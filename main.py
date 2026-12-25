@@ -475,7 +475,7 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
         return
     async with ctx.typing():
         resultado = await search_music(consulta)
-    await ctx.reply(resultado, suppress_embeds=True)
+    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
