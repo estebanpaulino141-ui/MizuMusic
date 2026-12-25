@@ -29,6 +29,7 @@ for variable, value in [('DISCORD_TOKEN', DISCORD_TOKEN), ('GEMINI_KEY', GEMINI_
 
 intents = discord.Intents.default()
 intents.message_content = True
+intents.voice_states = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 gemini = genai.Client(api_key=GEMINI_KEY)
 db_pool: asyncpg.Pool | None = None
@@ -173,7 +174,8 @@ async def search_music(query: str) -> str:
             status = "descarga disponible" if downloadable else "solo consultar licencia"
             details = f"• **{title}** — {creator} ({status})"
             if downloadable:
-                details += f"\n  !descargar {identifier}"
+                details += f"\n  !reproducir {identifier} — poner en cola de voz"
+                details += f"\n  !descargar {identifier} — enviar al chat"
             details += f"\n  [Abrir publicación](https://archive.org/details/{identifier})"
             lines.append(details)
             found += 1
@@ -185,16 +187,22 @@ async def search_music(query: str) -> str:
 
 
 def is_download_license(license_url: str) -> bool:
-    """Acepta dominio público y licencias Creative Commons identificables."""
+    """Permite CC BY, CC BY-SA y CC0/dominio público; excluye NC y ND."""
     from urllib.parse import urlparse
     if not license_url:
         return False
     parsed = urlparse(license_url)
     host = (parsed.hostname or "").lower()
-    path = parsed.path.lower()
+    path = parsed.path.lower().strip("/")
     if host not in {"creativecommons.org", "www.creativecommons.org"}:
         return False
-    return path.startswith(("/licenses/", "/publicdomain/"))
+    if path.startswith(("publicdomain/zero/", "publicdomain/mark/")):
+        return True
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] != "licenses":
+        return False
+    name = parts[1]
+    return name in {"by", "by-sa"}
 
 
 async def download_archive_audio(identifier: str) -> tuple[str, str]:
@@ -251,6 +259,91 @@ async def download_archive_audio(identifier: str) -> tuple[str, str]:
             handle.close()
 
     return await asyncio.to_thread(fetch_and_download)
+
+
+# Reproducción en canales de voz: solo archivos con licencia compatible.
+music_queues: dict[int, asyncio.Queue] = {}
+music_workers: dict[int, asyncio.Task] = {}
+current_tracks: dict[int, str] = {}
+
+def get_music_queue(guild_id: int) -> asyncio.Queue:
+    if guild_id not in music_queues:
+        music_queues[guild_id] = asyncio.Queue()
+    return music_queues[guild_id]
+
+async def music_worker(guild_id: int) -> None:
+    queue = get_music_queue(guild_id)
+    while True:
+        channel_id, path, filename = await queue.get()
+        try:
+            guild = bot.get_guild(guild_id)
+            channel = guild.get_channel(channel_id) if guild else None
+            if channel is None:
+                log.warning("Canal de voz no disponible para %s", guild_id)
+                continue
+            voice = guild.voice_client
+            if voice and voice.is_connected() and voice.channel != channel:
+                await voice.move_to(channel)
+            elif voice is None or not voice.is_connected():
+                voice = await channel.connect(timeout=25, reconnect=True)
+
+            loop = asyncio.get_running_loop()
+            finished = asyncio.Event()
+            current_tracks[guild_id] = filename
+            source = discord.FFmpegOpusAudio(
+                path,
+                executable=os.getenv("FFMPEG_PATH", "ffmpeg"),
+                options="-vn",
+            )
+
+            def after_playback(error: Exception | None) -> None:
+                if error:
+                    log.error("Error del reproductor de voz: %s", error)
+                loop.call_soon_threadsafe(finished.set)
+
+            voice.play(source, after=after_playback)
+            log.info("Reproduciendo en voz: %s", filename)
+            await finished.wait()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("No se pudo reproducir %s", filename)
+        finally:
+            current_tracks.pop(guild_id, None)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            queue.task_done()
+
+async def enqueue_voice_audio(ctx: commands.Context, identifier: str) -> None:
+    if ctx.guild is None:
+        await ctx.reply("La reproducción en voz solo está disponible dentro de un servidor.")
+        return
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.reply("Primero entra a un canal de voz y después pídeme la canción.")
+        return
+    channel = ctx.author.voice.channel
+    permissions = channel.permissions_for(ctx.guild.me)
+    if not permissions.connect or not permissions.speak:
+        await ctx.reply("Necesito los permisos Conectar y Hablar en ese canal.")
+        return
+    try:
+        path, filename = await download_archive_audio(identifier.strip())
+    except (PermissionError, ValueError, FileNotFoundError, OverflowError) as exc:
+        await ctx.reply(f"No puedo reproducir esa publicación: {exc}")
+        return
+    except Exception:
+        log.exception("Error preparando audio para voz.")
+        await ctx.reply("No pude preparar ese audio. Revisa los registros del servidor.")
+        return
+
+    queue = get_music_queue(ctx.guild.id)
+    await queue.put((channel.id, path, filename))
+    worker = music_workers.get(ctx.guild.id)
+    if worker is None or worker.done():
+        music_workers[ctx.guild.id] = asyncio.create_task(music_worker(ctx.guild.id))
+    await ctx.reply(f"🎶 {filename} añadida a la cola. Posición: {queue.qsize()}.")
 
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
@@ -375,6 +468,97 @@ async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
         except OSError:
             log.warning("No se pudo eliminar el archivo temporal %s", path)
 
+
+@bot.command(name='reproducir', aliases=['play', 'poner'])
+async def reproducir(ctx: commands.Context, *, identificador: str) -> None:
+    await enqueue_voice_audio(ctx, identificador)
+
+@bot.command(name='saltar', aliases=['skip', 'siguiente'])
+async def saltar(ctx: commands.Context) -> None:
+    voice = ctx.guild.voice_client if ctx.guild else None
+    if voice and (voice.is_playing() or voice.is_paused()):
+        voice.stop()
+        await ctx.reply("⏭️ Canción saltada.")
+    else:
+        await ctx.reply("Ahora mismo no estoy reproduciendo nada.")
+
+@bot.command(name='pausar', aliases=['pause'])
+async def pausar(ctx: commands.Context) -> None:
+    voice = ctx.guild.voice_client if ctx.guild else None
+    if voice and voice.is_playing():
+        voice.pause()
+        await ctx.reply("⏸️ Música pausada.")
+    else:
+        await ctx.reply("No hay música reproduciéndose.")
+
+@bot.command(name='reanudar', aliases=['resume', 'continuar'])
+async def reanudar(ctx: commands.Context) -> None:
+    voice = ctx.guild.voice_client if ctx.guild else None
+    if voice and voice.is_paused():
+        voice.resume()
+        await ctx.reply("▶️ Música reanudada.")
+    else:
+        await ctx.reply("No hay música pausada.")
+
+@bot.command(name='detener', aliases=['stop'])
+async def detener(ctx: commands.Context) -> None:
+    if ctx.guild:
+        queue = get_music_queue(ctx.guild.id)
+        while not queue.empty():
+            try:
+                _, path, _ = queue.get_nowait()
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+        voice = ctx.guild.voice_client
+        if voice and (voice.is_playing() or voice.is_paused()):
+            voice.stop()
+    await ctx.reply("⏹️ Reproducción detenida y cola vaciada.")
+
+@bot.command(name='salir', aliases=['leave', 'desconectar'])
+async def salir(ctx: commands.Context) -> None:
+    if not ctx.guild:
+        return
+    queue = get_music_queue(ctx.guild.id)
+    while not queue.empty():
+        try:
+            _, path, _ = queue.get_nowait()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            queue.task_done()
+        except asyncio.QueueEmpty:
+            break
+    voice = ctx.guild.voice_client
+    if voice:
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+        await voice.disconnect()
+        await ctx.reply("👋 Salí del canal de voz.")
+    else:
+        await ctx.reply("No estoy conectado a ningún canal de voz.")
+
+@bot.command(name='cola', aliases=['queue'])
+async def cola(ctx: commands.Context) -> None:
+    if not ctx.guild:
+        return
+    queue = get_music_queue(ctx.guild.id)
+    upcoming = list(queue._queue)
+    lines = ["🎶 Cola de MizuMusic"]
+    current = current_tracks.get(ctx.guild.id)
+    if current:
+        lines.append(f"▶️ Ahora: {current}")
+    if upcoming:
+        lines.extend(f"{index}. {item[2]}" for index, item in enumerate(upcoming, 1))
+    if not current and not upcoming:
+        lines.append("La cola está vacía.")
+    await ctx.reply("\n".join(lines))
+
 @bot.command(name='hola')
 async def hola(ctx: commands.Context) -> None:
     await ctx.reply(f'¡Hola, {ctx.author.mention}! Soy MizuMusic. 🎵')
@@ -416,6 +600,8 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!buscar <canción o artista>` — encontrar originales y variantes.\n'
         '`!variantes <canción>` — buscar remixes, slowed, sped up y edits.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
+        '`!reproducir <identificador>` — reproducir en tu canal de voz.\n'
+        '`!cola`, `!saltar`, `!pausar`, `!reanudar`, `!detener`, `!salir` — controles de música.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
         'Puedo buscar canciones y variantes en Apple Music e Internet Archive. Las descargas solo se permiten cuando la publicación declara una licencia compatible; no extraigo audio de YouTube.'
