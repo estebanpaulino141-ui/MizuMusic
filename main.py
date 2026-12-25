@@ -108,7 +108,7 @@ async def on_message(message: discord.Message) -> None:
         return
 
     # Wake words: Mizu, MizuMusic, música, music, or standalone M.
-    wake_pattern = r'(?i)\\b(?:mizumusic|mizu|música|musica|music|m)\\b'
+    wake_pattern = r'(?i)\b(?:mizumusic|mizu|música|musica|music|m)\b'
     if not re.search(wake_pattern, message.content):
         return
 
