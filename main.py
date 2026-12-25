@@ -78,57 +78,157 @@ async def delete_history(user_id: int) -> None:
         await connection.execute('DELETE FROM user_memory WHERE user_id = $1', user_id)
 
 async def search_music(query: str) -> str:
-    """Busca canciones por coincidencia aproximada y devuelve enlaces."""
+    """Busca versiones en iTunes y archivos de audio con licencia descargable en Internet Archive."""
     from difflib import SequenceMatcher
-    from urllib.parse import urlencode, quote_plus
+    from urllib.parse import urlencode
     from urllib.request import Request, urlopen
 
-    def fetch_results() -> list[dict]:
-        params = urlencode({"term": query, "entity": "song", "limit": 25, "media": "music"})
-        request = Request(
-            f"https://itunes.apple.com/search?{params}",
-            headers={"User-Agent": "MizuMusic/1.0"}
-        )
-        with urlopen(request, timeout=12) as response:
-            return json.loads(response.read().decode("utf-8")).get("results", [])
+    def get_json(url: str) -> dict:
+        request = Request(url, headers={"User-Agent": "MizuMusic/1.0"})
+        with urlopen(request, timeout=15) as response:
+            return json.loads(response.read().decode("utf-8"))
 
-    try:
-        results = await asyncio.to_thread(fetch_results)
-    except Exception:
-        log.exception("Falló la búsqueda musical.")
-        return "No pude consultar el catálogo musical ahora mismo. Inténtalo de nuevo."
+    def fetch_itunes() -> list[dict]:
+        params = urlencode({"term": query, "entity": "song", "limit": 20, "media": "music"})
+        return get_json(f"https://itunes.apple.com/search?{params}").get("results", [])
 
-    if not results:
-        return f"No encontré una coincidencia clara para **{query}**. [Buscar en YouTube](https://www.youtube.com/results?{urlencode({'search_query': query})})"
+    def fetch_archive() -> list[dict]:
+        params = urlencode({
+            "q": f'({query}) AND mediatype:audio',
+            "fl[]": ["identifier", "title", "creator", "licenseurl", "format"],
+            "rows": 12,
+            "page": 1,
+            "output": "json",
+        }, doseq=True)
+        data = get_json(f"https://archive.org/advancedsearch.php?{params}")
+        return data.get("response", {}).get("docs", [])
 
-    needle = query.casefold().strip()
-    ranked = []
-    for item in results:
-        title = item.get("trackName", "")
-        artist = item.get("artistName", "")
-        combined = f"{title} {artist}".casefold()
-        score = max(
-            SequenceMatcher(None, needle, combined).ratio(),
-            SequenceMatcher(None, needle, title.casefold()).ratio(),
-            SequenceMatcher(None, needle, artist.casefold()).ratio() * 0.82,
-        )
-        ranked.append((score, item))
-    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    itunes_results, archive_results = await asyncio.gather(
+        asyncio.to_thread(fetch_itunes),
+        asyncio.to_thread(fetch_archive),
+        return_exceptions=True,
+    )
 
-    lines = [f"🎵 **Posibles coincidencias para: {query}**"]
-    for score, item in ranked[:5]:
-        title = item.get("trackName", "Título desconocido")
-        artist = item.get("artistName", "Artista desconocido")
-        apple = item.get("trackViewUrl")
-        youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist} official"})
-        confidence = "alta" if score >= 0.65 else "posible"
-        line = f"• **{title}** — {artist} _(coincidencia {confidence})_"
-        if apple:
-            line += f" · [Apple Music/iTunes]({apple})"
-        lines.append(line + f" · [YouTube]({youtube})")
-    lines.append("\n*Son sugerencias automáticas; elige la versión correcta.*")
+    lines = [f"🎵 **Resultados para: {query}**"]
+    found = 0
+
+    if not isinstance(itunes_results, Exception):
+        needle = query.casefold().strip()
+        ranked = []
+        for item in itunes_results:
+            title = item.get("trackName", "")
+            artist = item.get("artistName", "")
+            combined = f"{title} {artist}".casefold()
+            score = max(
+                SequenceMatcher(None, needle, combined).ratio(),
+                SequenceMatcher(None, needle, title.casefold()).ratio(),
+                SequenceMatcher(None, needle, artist.casefold()).ratio() * 0.82,
+            )
+            ranked.append((score, item))
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        if ranked:
+            lines.append("\n**Apple Music — catálogo y versiones**")
+        for score, item in ranked[:5]:
+            title = item.get("trackName", "Título desconocido")
+            artist = item.get("artistName", "Artista desconocido")
+            apple = item.get("trackViewUrl")
+            youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist}"})
+            line = f"• **{title}** — {artist}"
+            if apple:
+                line += f" · [Escuchar]({apple})"
+            line += f" · [Ver versiones en YouTube]({youtube})"
+            lines.append(line)
+            found += 1
+
+    if not isinstance(archive_results, Exception) and archive_results:
+        lines.append("\n**Internet Archive — archivos y versiones compartidas**")
+        for item in archive_results[:8]:
+            identifier = item.get("identifier", "")
+            title = item.get("title") or identifier
+            creator = item.get("creator") or "Creador no indicado"
+            license_url = item.get("licenseurl") or ""
+            downloadable = is_download_license(license_url)
+            status = "descarga disponible" if downloadable else "solo consultar licencia"
+            details = f"• **{title}** — {creator} ({status})"
+            if downloadable:
+                details += f"\n  !descargar {identifier}"
+            details += f"\n  [Abrir publicación](https://archive.org/details/{identifier})"
+            lines.append(details)
+            found += 1
+
+    if not found:
+        lines.append("No encontré resultados en estos catálogos. Prueba con el título, artista o una variante.")
+    lines.append("\nLas descargas solo se habilitan para archivos cuya publicación declara una licencia que permite compartirlos.")
     return "\n".join(lines)
 
+
+def is_download_license(license_url: str) -> bool:
+    """Acepta dominio público y licencias Creative Commons identificables."""
+    from urllib.parse import urlparse
+    if not license_url:
+        return False
+    parsed = urlparse(license_url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    if host not in {"creativecommons.org", "www.creativecommons.org"}:
+        return False
+    return path.startswith(("/licenses/", "/publicdomain/"))
+
+
+async def download_archive_audio(identifier: str) -> tuple[str, str]:
+    """Descarga un archivo de Internet Archive solo si sus metadatos declaran licencia permitida."""
+    import tempfile
+    from urllib.parse import quote
+    from urllib.request import Request, urlopen
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", identifier):
+        raise ValueError("Identificador no válido.")
+
+    def fetch_and_download() -> tuple[str, str]:
+        metadata_url = f"https://archive.org/metadata/{quote(identifier)}"
+        request = Request(metadata_url, headers={"User-Agent": "MizuMusic/1.0"})
+        with urlopen(request, timeout=15) as response:
+            metadata = json.loads(response.read().decode("utf-8"))
+
+        license_url = metadata.get("metadata", {}).get("licenseurl", "")
+        if not is_download_license(license_url):
+            raise PermissionError("Esta publicación no declara una licencia Creative Commons o de dominio público compatible.")
+
+        candidates = []
+        for item in metadata.get("files", []):
+            name = item.get("name", "")
+            if name.lower().endswith((".mp3", ".ogg", ".oga", ".flac", ".wav")) and not item.get("private"):
+                try:
+                    size = int(item.get("size", 0))
+                except (TypeError, ValueError):
+                    size = 0
+                if size > 0:
+                    candidates.append((size, name))
+        if not candidates:
+            raise FileNotFoundError("No encontré un archivo de audio descargable en esa publicación.")
+
+        max_bytes = int(float(os.getenv("MAX_AUDIO_MB", "8")) * 1024 * 1024)
+        candidates.sort(key=lambda pair: (pair[0] > max_bytes, pair[0]))
+        size, filename = candidates[0]
+        if size > max_bytes:
+            raise OverflowError(f"El archivo supera el límite configurado de {max_bytes // (1024 * 1024)} MB.")
+
+        audio_url = f"https://archive.org/download/{quote(identifier)}/{quote(filename)}"
+        audio_request = Request(audio_url, headers={"User-Agent": "MizuMusic/1.0"})
+        with urlopen(audio_request, timeout=45) as response:
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise OverflowError("El archivo supera el límite de tamaño configurado.")
+
+        suffix = os.path.splitext(filename)[1].lower() or ".mp3"
+        handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        try:
+            handle.write(data)
+            return handle.name, os.path.basename(filename)
+        finally:
+            handle.close()
+
+    return await asyncio.to_thread(fetch_and_download)
 
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
@@ -215,6 +315,35 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
         resultado = await search_music(consulta)
     await ctx.reply(resultado, suppress_embeds=True)
 
+
+@bot.command(name='descargar', aliases=['enviaaudio'])
+async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
+    """Envía al chat un audio de Internet Archive con licencia compatible."""
+    async with ctx.typing():
+        try:
+            path, filename = await download_archive_audio(identificador.strip())
+        except PermissionError as exc:
+            await ctx.reply(f"⛔ No puedo descargar esa publicación: {exc}")
+            return
+        except (ValueError, FileNotFoundError, OverflowError) as exc:
+            await ctx.reply(f"⚠️ {exc}")
+            return
+        except Exception:
+            log.exception("Error descargando audio de Internet Archive.")
+            await ctx.reply("No pude descargar ese audio ahora mismo. Inténtalo más tarde.")
+            return
+
+    try:
+        await ctx.reply(
+            content=f"🎧 **{filename}** — audio adjunto. Puedes reproducirlo directamente en este chat.",
+            file=discord.File(path, filename=filename),
+        )
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            log.warning("No se pudo eliminar el archivo temporal %s", path)
+
 @bot.command(name='hola')
 async def hola(ctx: commands.Context) -> None:
     await ctx.reply(f'¡Hola, {ctx.author.mention}! Soy MizuMusic. 🎵')
@@ -253,9 +382,11 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
+        '`!buscar <canción>` — encontrar originales y variantes.\n'
+        '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Puedo encontrar canciones por título aproximado, artista o descripción y compartir enlaces. No extraigo audio de vídeos de YouTube.'
+        'Puedo buscar canciones y variantes en Apple Music e Internet Archive. Las descargas solo se permiten cuando la publicación declara una licencia compatible; no extraigo audio de YouTube.'
     )
 
 async def main() -> None:
