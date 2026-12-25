@@ -89,8 +89,19 @@ async def search_music(query: str) -> str:
             return json.loads(response.read().decode("utf-8"))
 
     def fetch_itunes() -> list[dict]:
-        params = urlencode({"term": query, "entity": "song", "limit": 20, "media": "music"})
-        return get_json(f"https://itunes.apple.com/search?{params}").get("results", [])
+        # Busca términos de variantes sin extraer audio de plataformas.
+        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} funk remix", f"{query} edit"]
+        combined: dict[str, dict] = {}
+        for term in terms:
+            params = urlencode({"term": term, "entity": "song", "limit": 20, "media": "music"})
+            try:
+                for item in get_json(f"https://itunes.apple.com/search?{params}").get("results", []):
+                    key = str(item.get("trackId") or item.get("trackViewUrl") or "")
+                    if key:
+                        combined[key] = item
+            except Exception:
+                log.exception("Falló una búsqueda de Apple Music para %r", term)
+        return list(combined.values())
 
     def fetch_archive() -> list[dict]:
         params = urlencode({
@@ -128,15 +139,18 @@ async def search_music(query: str) -> str:
         ranked.sort(key=lambda pair: pair[0], reverse=True)
         if ranked:
             lines.append("\n**Apple Music — catálogo y versiones**")
-        for score, item in ranked[:5]:
+        for score, item in ranked[:12]:
             title = item.get("trackName", "Título desconocido")
             artist = item.get("artistName", "Artista desconocido")
             apple = item.get("trackViewUrl")
-            youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist}"})
-            line = f"• **{title}** — {artist}"
+            youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist} remix slowed sped up"})
+            lower_title = title.casefold()
+            tags = [label for word, label in [("remix", "Remix"), ("slowed", "Slowed"), ("sped up", "Sped up"), ("nightcore", "Nightcore"), ("edit", "Edit"), ("cover", "Cover"), ("funk", "Funk")] if word in lower_title]
+            variant = f" [{', '.join(tags)}]" if tags else ""
+            line = f"• **{title}** — {artist}{variant}"
             if apple:
                 line += f" · [Escuchar]({apple})"
-            line += f" · [Ver versiones en YouTube]({youtube})"
+            line += f" · [Buscar más versiones]({youtube})"
             lines.append(line)
             found += 1
 
@@ -270,12 +284,12 @@ async def on_message(message: discord.Message) -> None:
         question = '¡Hola! Me has llamado. ¿En qué puedo ayudarte?'
 
     music_intent = re.search(
-        r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|la canción|la cancion|el tema|la de)\b",
+        r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|dame|muestra|muéstrame|versiones|variantes|remix|remixes|slowed|sped up|nightcore|descarga|descargar|la canción|la cancion|el tema|la de)\b",
         question
     )
     if music_intent:
         music_query = re.sub(
-            r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|música|musica|canción|cancion|tema|la de)\b",
+            r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|dame|muestra|muéstrame|música|musica|canción|cancion|tema|versiones|variantes|la de)\b",
             " ",
             question
         ).strip(" ,.!?¿¡:")
@@ -315,6 +329,15 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
         resultado = await search_music(consulta)
     await ctx.reply(resultado, suppress_embeds=True)
 
+
+@bot.command(name='variantes', aliases=['remixes', 'versiones'])
+async def variantes(ctx: commands.Context, *, consulta: str) -> None:
+    if len(consulta) > 250:
+        await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
+        return
+    async with ctx.typing():
+        resultado = await search_music(consulta)
+    await ctx.reply(resultado, suppress_embeds=True)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
@@ -382,7 +405,8 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
-        '`!buscar <canción>` — encontrar originales y variantes.\n'
+        '`!buscar <canción o artista>` — encontrar originales y variantes.\n'
+        '`!variantes <canción>` — buscar remixes, slowed, sped up y edits.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
