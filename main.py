@@ -77,6 +77,59 @@ async def delete_history(user_id: int) -> None:
     async with db_pool.acquire() as connection:
         await connection.execute('DELETE FROM user_memory WHERE user_id = $1', user_id)
 
+async def search_music(query: str) -> str:
+    """Busca canciones por coincidencia aproximada y devuelve enlaces."""
+    from difflib import SequenceMatcher
+    from urllib.parse import urlencode, quote_plus
+    from urllib.request import Request, urlopen
+
+    def fetch_results() -> list[dict]:
+        params = urlencode({"term": query, "entity": "song", "limit": 25, "media": "music"})
+        request = Request(
+            f"https://itunes.apple.com/search?{params}",
+            headers={"User-Agent": "MizuMusic/1.0"}
+        )
+        with urlopen(request, timeout=12) as response:
+            return json.loads(response.read().decode("utf-8")).get("results", [])
+
+    try:
+        results = await asyncio.to_thread(fetch_results)
+    except Exception:
+        log.exception("Falló la búsqueda musical.")
+        return "No pude consultar el catálogo musical ahora mismo. Inténtalo de nuevo."
+
+    if not results:
+        return f"No encontré una coincidencia clara para **{query}**. [Buscar en YouTube](https://www.youtube.com/results?{urlencode({'search_query': query})})"
+
+    needle = query.casefold().strip()
+    ranked = []
+    for item in results:
+        title = item.get("trackName", "")
+        artist = item.get("artistName", "")
+        combined = f"{title} {artist}".casefold()
+        score = max(
+            SequenceMatcher(None, needle, combined).ratio(),
+            SequenceMatcher(None, needle, title.casefold()).ratio(),
+            SequenceMatcher(None, needle, artist.casefold()).ratio() * 0.82,
+        )
+        ranked.append((score, item))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+
+    lines = [f"🎵 **Posibles coincidencias para: {query}**"]
+    for score, item in ranked[:5]:
+        title = item.get("trackName", "Título desconocido")
+        artist = item.get("artistName", "Artista desconocido")
+        apple = item.get("trackViewUrl")
+        youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist} official"})
+        confidence = "alta" if score >= 0.65 else "posible"
+        line = f"• **{title}** — {artist} _(coincidencia {confidence})_"
+        if apple:
+            line += f" · [Apple Music/iTunes]({apple})"
+        lines.append(line + f" · [YouTube]({youtube})")
+    lines.append("\n*Son sugerencias automáticas; elige la versión correcta.*")
+    return "\n".join(lines)
+
+
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
     transcript = '\n'.join(
@@ -132,6 +185,15 @@ async def on_message(message: discord.Message) -> None:
         await message.reply(answer[start:start + 1900] if start == 0 else answer[start:start + 1900])
 
 
+@bot.command(name='buscar', aliases=['cancion', 'musica'])
+async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
+    if len(consulta) > 250:
+        await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
+        return
+    async with ctx.typing():
+        resultado = await search_music(consulta)
+    await ctx.reply(resultado, suppress_embeds=True)
+
 @bot.command(name='hola')
 async def hola(ctx: commands.Context) -> None:
     await ctx.reply(f'¡Hola, {ctx.author.mention}! Soy MizuMusic. 🎵')
@@ -172,7 +234,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!pregunta <texto>` — hablar con la IA.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'La reproducción de música se añadirá en una siguiente etapa.'
+        'Puedo encontrar canciones por título aproximado, artista o descripción y compartir enlaces. No extraigo audio de vídeos de YouTube.'
     )
 
 async def main() -> None:
