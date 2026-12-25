@@ -169,6 +169,27 @@ async def on_message(message: discord.Message) -> None:
     if not question:
         question = '¡Hola! Me has llamado. ¿En qué puedo ayudarte?'
 
+    music_intent = re.search(
+        r"(?i)\\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|la canción|la cancion|el tema|la de)\\b",
+        question
+    )
+    if music_intent:
+        music_query = re.sub(
+            r"(?i)\\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|música|musica|canción|cancion|tema|la de)\\b",
+            " ",
+            question
+        ).strip(" ,.!?¿¡:")
+        if not music_query:
+            await message.reply(
+                "¡Claro! 🎵 Dime el nombre, artista o alguna pista de la canción. "
+                "También puedo buscarla aunque no recuerdes el título exacto."
+            )
+            return
+        async with message.channel.typing():
+            result = await search_music(music_query)
+        await message.reply(result, suppress_embeds=True)
+        return
+
     if len(question) > 4000:
         await message.reply('Tu mensaje es demasiado largo. Envíamelo en menos de 4000 caracteres.')
         return
