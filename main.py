@@ -92,24 +92,32 @@ async def search_music(query: str) -> str:
     from urllib.parse import urlencode
     from urllib.request import Request, urlopen
 
-    def get_json(url: str) -> dict:
+    def get_json(url: str, timeout: int = 8) -> dict:
         request = Request(url, headers={"User-Agent": "MizuMusic/1.0"})
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def fetch_itunes() -> list[dict]:
-        # Busca términos de variantes sin extraer audio de plataformas.
-        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} funk remix", f"{query} edit"]
+        # Consultas paralelas y con límite de espera para que un proveedor lento
+        # no bloquee toda la búsqueda musical.
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        def fetch_term(term: str) -> list[dict]:
+            params = urlencode({"term": term, "entity": "song", "limit": 15, "media": "music"})
+            data = get_json(f"https://itunes.apple.com/search?{params}", timeout=7)
+            return data.get("results", [])
         combined: dict[str, dict] = {}
-        for term in terms:
-            params = urlencode({"term": term, "entity": "song", "limit": 20, "media": "music"})
-            try:
-                for item in get_json(f"https://itunes.apple.com/search?{params}").get("results", []):
-                    key = str(item.get("trackId") or item.get("trackViewUrl") or "")
-                    if key:
-                        combined[key] = item
-            except Exception:
-                log.exception("Falló una búsqueda de Apple Music para %r", term)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {executor.submit(fetch_term, term): term for term in terms}
+            for future in as_completed(futures, timeout=9):
+                term = futures[future]
+                try:
+                    for item in future.result():
+                        key = str(item.get("trackId") or item.get("trackViewUrl") or "")
+                        if key:
+                            combined[key] = item
+                except Exception as exc:
+                    log.warning("Búsqueda de Apple Music omitida para %r: %s", term, exc)
         return list(combined.values())
 
     def fetch_archive() -> list[dict]:
@@ -120,7 +128,7 @@ async def search_music(query: str) -> str:
             "page": 1,
             "output": "json",
         }, doseq=True)
-        data = get_json(f"https://archive.org/advancedsearch.php?{params}")
+        data = get_json(f"https://archive.org/advancedsearch.php?{params}", timeout=10)
         return data.get("response", {}).get("docs", [])
 
     itunes_results, archive_results = await asyncio.gather(
@@ -364,6 +372,35 @@ async def ask_gemini(user_id: int, question: str) -> str:
 async def on_ready() -> None:
     log.info('MizuMusic está conectado como %s', bot.user)
 
+async def send_long_message(destination, content: str, *, reply_to=None, suppress_embeds: bool = False) -> None:
+    """Envía texto en fragmentos que respetan el límite de Discord."""
+    limit = 1850
+    chunks: list[str] = []
+    current = ""
+    for line in content.splitlines():
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            if current:
+                chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks = ["No hay resultados para mostrar."]
+    for index, chunk in enumerate(chunks):
+        if index == 0 and reply_to is not None:
+            await reply_to.reply(chunk, suppress_embeds=suppress_embeds)
+        else:
+            await destination.send(chunk, suppress_embeds=suppress_embeds)
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.author.bot:
@@ -402,7 +439,7 @@ async def on_message(message: discord.Message) -> None:
             return
         async with message.channel.typing():
             result = await search_music(music_query)
-        await message.reply(result, suppress_embeds=True)
+        await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True)
         return
 
     if len(question) > 4000:
@@ -428,7 +465,7 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
         return
     async with ctx.typing():
         resultado = await search_music(consulta)
-    await ctx.reply(resultado, suppress_embeds=True)
+    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True)
 
 
 @bot.command(name='variantes', aliases=['remixes', 'versiones'])
