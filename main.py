@@ -188,9 +188,53 @@ async def search_music(query: str) -> str:
         verified.sort(key=lambda item: int(item.get("downloads") or 0), reverse=True)
         return verified[:8]
 
-    itunes_results, archive_results = await asyncio.gather(
+    def fetch_openverse() -> list[dict]:
+        """Busca audio abierto en Openverse y filtra licencias compatibles."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        found: dict[str, dict] = {}
+
+        def search_term(term: str) -> list[dict]:
+            params = urlencode({"q": term, "page_size": 20})
+            data = get_json(f"https://api.openverse.org/v1/audio/?{params}", timeout=10)
+            return data.get("results", [])
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(search_term, term) for term in terms]
+            for future in as_completed(futures):
+                try:
+                    for item in future.result():
+                        identifier = str(item.get("id") or "")
+                        license_name = str(item.get("license") or "").lower()
+                        license_url = str(item.get("license_url") or "").lower()
+                        allowed_name = license_name in {"by", "by-sa", "cc0", "pdm"}
+                        allowed_url = (
+                            "creativecommons.org/licenses/by/" in license_url
+                            or "creativecommons.org/licenses/by-sa/" in license_url
+                            or "creativecommons.org/publicdomain/zero/" in license_url
+                            or "creativecommons.org/publicdomain/mark/" in license_url
+                        )
+                        if identifier and allowed_name and allowed_url and item.get("url"):
+                            found[identifier] = item
+                except Exception as exc:
+                    log.warning("Búsqueda de Openverse omitida: %s", exc)
+
+        needle = query.casefold().strip()
+        ranked = sorted(
+            found.values(),
+            key=lambda item: max(
+                SequenceMatcher(None, needle, str(item.get("title") or "").casefold()).ratio(),
+                SequenceMatcher(None, needle, f"{item.get('title') or ''} {item.get('creator') or ''}".casefold()).ratio(),
+            ),
+            reverse=True,
+        )
+        return ranked[:6]
+
+    itunes_results, archive_results, openverse_results = await asyncio.gather(
         asyncio.to_thread(fetch_itunes),
         asyncio.to_thread(fetch_archive),
+        asyncio.to_thread(fetch_openverse),
         return_exceptions=True,
     )
 
@@ -227,6 +271,29 @@ async def search_music(query: str) -> str:
             line += f" · [Buscar más versiones]({youtube})"
             lines.append(line)
             found += 1
+
+    if not isinstance(openverse_results, Exception) and openverse_results:
+        lines.append("\\n**Audio con licencias abiertas — Openverse**")
+        for item in openverse_results:
+            title = item.get("title") or "Audio sin título"
+            creator = item.get("creator") or "Creador no indicado"
+            license_name = str(item.get("license") or "").upper()
+            audio_url = item.get("url")
+            landing = item.get("foreign_landing_url")
+            license_url = item.get("license_url")
+            details = f"• **{title}** — {creator} · Licencia {license_name}"
+            if audio_url:
+                details += f" · [Abrir audio]({audio_url})"
+            if landing:
+                details += f" · [Publicación original]({landing})"
+            if license_url:
+                details += f" · [Licencia]({license_url})"
+            details += "\\n  _Comprueba la licencia en la publicación original y atribuye al creador._"
+            lines.append(details)
+            found += 1
+    elif isinstance(openverse_results, Exception):
+        log.warning("No se pudo consultar Openverse: %s", openverse_results)
+        lines.append("\\n**Openverse:** no pude consultar el catálogo en este momento.")
 
     if not isinstance(archive_results, Exception) and archive_results:
         lines.append("\n**Archivos de audio compartibles — Internet Archive**")
