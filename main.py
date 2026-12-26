@@ -107,8 +107,8 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     headers = {"User-Agent": "MizuMusic/1.2"}
 
     # Normaliza y amplía la consulta para no depender de una coincidencia exacta.
-    clean_query = re.sub(r"\\s+", " ", query).strip()
-    words = re.findall(r"[\\w]+", clean_query, flags=re.UNICODE)
+    clean_query = re.sub(r"\s+", " ", query).strip()
+    words = re.findall(r"[\w]+", clean_query, flags=re.UNICODE)
     if variants:
         terms = [
             f'"{clean_query}" remix',
