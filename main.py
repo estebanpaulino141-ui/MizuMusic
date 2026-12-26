@@ -175,7 +175,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         # No buscar palabras aisladas: reduce resultados ajenos y audiolibros.
     # Refuerzo de búsquedas para el funk de edits: muchos títulos aparecen
     # como montagem o automotivo y no contienen literalmente la palabra funk.
-    if re.search(r"(?i)\\bfunk\\b", search_base):
+    if re.search(r"(?i)\bfunk\b", search_base):
         funk_terms = [
             "Brazilian funk", "baile funk", "funk carioca",
             "montagem", "funk automotivo", "mandelao funk",
