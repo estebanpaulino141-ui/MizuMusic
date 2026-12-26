@@ -309,18 +309,20 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                     f'• **{track["title"]}** — {" · ".join(details)} · '
                     f'[Abrir enlace oficial]({track["url"]})'
                 )
+                items.append({**track, "_provider": "apple"})
         else:
             lines.append("\n**Apple Music / iTunes:** no encontré coincidencias en el catálogo.")
     else:
         log.warning("El catálogo de Apple no está disponible: %s", catalog_results)
         lines.append("\n**Apple Music / iTunes:** catálogo temporalmente no disponible.")
 
-    if items:
-        lines.append("\nPulsa el botón verde del audio con licencia compatible para recibirlo como mensaje de voz reproducible.")
-    if not items and not (isinstance(catalog_results, list) and catalog_results):
+    playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
+    if playable_items:
+        lines.append("\nPulsa **▶️ Reproducir aquí** para recibir un audio con licencia compatible como mensaje de voz.")
+    if isinstance(catalog_results, list) and catalog_results:
+        lines.append("\nEn cada resultado de Apple puedes abrir la fuente oficial o buscar una versión de audio disponible para enviar al chat.")
+    if not items:
         lines.append("\nNo encontré resultados en las fuentes consultadas para esa búsqueda.")
-    elif not items:
-        lines.append("\nEstos resultados son enlaces oficiales; no son archivos de audio descargables desde MizuMusic.")
     return "\n".join(lines), items
 
 
@@ -658,15 +660,54 @@ class OpenverseDownloadButton(discord.ui.Button):
                     log.warning("No se pudo eliminar el archivo temporal %s", path)
 
 
+class AppleSearchFreeButton(discord.ui.Button):
+    def __init__(self, item: dict):
+        title = str(item.get("title") or "audio")
+        artist = str(item.get("artist") or "")
+        query = f"{title} {artist}".strip()
+        import hashlib
+        token = hashlib.sha1(query.encode("utf-8")).hexdigest()[:16]
+        super().__init__(
+            label="🔎 Buscar audio disponible",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"mizumusic:apple-search:{token}",
+        )
+        self.query = query
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result, items = await safe_search_music(self.query)
+        view = MusicResultsView(items) if items else None
+        await interaction.followup.send(
+            result[:1900],
+            view=view,
+            ephemeral=True,
+            suppress_embeds=True,
+        )
+
+
 class MusicResultsView(discord.ui.View):
     def __init__(self, items: list[dict]):
         super().__init__(timeout=1800)
-        for item in items[:25]:
-            if item.get("_provider") == "openverse":
-                self.add_item(OpenverseDownloadButton(item))
-
-            elif item.get("_provider") == "archive":
-                self.add_item(ArchiveDownloadButton(item))
+        for item in items:
+            provider = item.get("_provider")
+            if provider == "openverse":
+                if len(self.children) < 25:
+                    self.add_item(OpenverseDownloadButton(item))
+            elif provider == "archive":
+                if len(self.children) < 25:
+                    self.add_item(ArchiveDownloadButton(item))
+            elif provider == "apple" and len(self.children) <= 23:
+                url = str(item.get("url") or "")
+                if url.startswith("https://"):
+                    self.add_item(discord.ui.Button(
+                        label="🎧 Abrir oficial",
+                        style=discord.ButtonStyle.link,
+                        url=url,
+                    ))
+                    self.add_item(AppleSearchFreeButton(item))
+            if len(self.children) >= 25:
+                break
 
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
@@ -820,7 +861,7 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
-    progress = await ctx.reply("🔎 Buscando archivos de audio descargables...")
+    progress = await ctx.reply("🔎 Buscando en catálogos musicales y fuentes de audio disponibles...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta)
     view = MusicResultsView(audio_items) if audio_items else None
@@ -836,7 +877,7 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
-    progress = await ctx.reply("🔎 Buscando variantes descargables...")
+    progress = await ctx.reply("🔎 Buscando remixes y variantes en varios catálogos...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta, variants=True)
     view = MusicResultsView(audio_items) if audio_items else None
