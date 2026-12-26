@@ -439,17 +439,17 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
 
     if isinstance(youtube_results, list):
         if youtube_results:
-            lines.append("\\n**YouTube — vídeos encontrados (miniaturas y enlaces)**")
+            lines.append("\n**YouTube — vídeos encontrados (miniaturas y enlaces)**")
             for video in youtube_results:
                 lines.append(f'• **{video["title"]}** — {video["artist"]} · [Ver vídeo]({video["url"]})')
                 items.append(video)
         else:
-            lines.append("\\n**YouTube:** no encontré vídeos para esa búsqueda.")
+            lines.append("\n**YouTube:** no encontré vídeos para esa búsqueda.")
     elif youtube_results is None:
-        lines.append("\\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
+        lines.append("\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
     else:
         log.warning("YouTube Search falló: %s", youtube_results)
-        lines.append("\\n**YouTube:** catálogo temporalmente no disponible.")
+        lines.append("\n**YouTube:** catálogo temporalmente no disponible.")
 
     playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
     if playable_items:
