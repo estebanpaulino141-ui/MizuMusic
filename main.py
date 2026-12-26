@@ -177,7 +177,8 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
         found = {}
         for batch in batches:
             if isinstance(batch, Exception):
-                log.warning("Consulta de Openverse falló: %s", batch)                continue
+                log.warning("Consulta de Openverse falló: %s", batch)
+                continue
             for item in batch:
                 identifier = str(item.get("id") or "")
                 license_name = str(item.get("license") or "").lower()
@@ -483,7 +484,8 @@ async def enqueue_voice_audio(ctx: commands.Context, identifier: str) -> None:
     await queue.put((channel.id, path, filename))
     worker = music_workers.get(ctx.guild.id)
     if worker is None or worker.done():
-        music_workers[ctx.guild.id] = asyncio.create_task(music_worker(ctx.guild.id))    await ctx.reply(f"🎶 {filename} añadida a la cola. Posición: {queue.qsize()}.")
+        music_workers[ctx.guild.id] = asyncio.create_task(music_worker(ctx.guild.id))
+    await ctx.reply(f"🎶 {filename} añadida a la cola. Posición: {queue.qsize()}.")
 
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
@@ -536,7 +538,8 @@ async def send_long_message(destination, content: str, *, reply_to=None, suppres
             line = line[limit:]
         candidate = f"{current}\n{line}" if current else line
         if len(candidate) > limit:
-            if current:                chunks.append(current)
+            if current:
+                chunks.append(current)
             current = line
         else:
             current = candidate
@@ -709,7 +712,8 @@ async def pausar(ctx: commands.Context) -> None:
     voice = ctx.guild.voice_client if ctx.guild else None
     if voice and voice.is_playing():
         voice.pause()
-        await ctx.reply("⏸️ Música pausada.")    else:
+        await ctx.reply("⏸️ Música pausada.")
+    else:
         await ctx.reply("No hay música reproduciéndose.")
 
 @bot.command(name='reanudar', aliases=['resume', 'continuar'])
@@ -725,7 +729,8 @@ async def reanudar(ctx: commands.Context) -> None:
 async def detener(ctx: commands.Context) -> None:
     if ctx.guild:
         queue = get_music_queue(ctx.guild.id)
-        while not queue.empty():            try:
+        while not queue.empty():
+            try:
                 _, path, _ = queue.get_nowait()
                 try:
                     os.remove(path)
