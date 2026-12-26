@@ -221,13 +221,48 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                     }
         return list(found.values())[:8]
 
+    async def fetch_itunes(session):
+        """Busca canciones en el catálogo público de Apple; devuelve enlaces, no archivos de audio."""
+        search_terms = [clean_query]
+        if variants:
+            search_terms.extend([f"{clean_query} remix", f"{clean_query} slowed"])
+        search_terms = list(dict.fromkeys(term for term in search_terms if term))[:3]
+
+        async def one(term):
+            params = urlencode({"term": term, "entity": "song", "limit": 10})
+            data = await get_json(session, f"https://itunes.apple.com/search?{params}")
+            return data.get("results", [])
+
+        batches = await asyncio.gather(*(one(term) for term in search_terms), return_exceptions=True)
+        found = {}
+        for batch in batches:
+            if isinstance(batch, Exception):
+                log.warning("El catálogo de Apple no respondió a una consulta: %s", batch)
+                continue
+            for track in batch:
+                url = str(track.get("trackViewUrl") or "")
+                name = str(track.get("trackName") or "").strip()
+                artist = str(track.get("artistName") or "").strip()
+                if not url.startswith("https://") or not name:
+                    continue
+                found[url] = {
+                    "title": name,
+                    "artist": artist or "Artista no indicado",
+                    "album": str(track.get("collectionName") or ""),
+                    "url": url,
+                    "year": str(track.get("releaseDate") or "")[:4],
+                    "duration_ms": int(track.get("trackTimeMillis") or 0),
+                }
+        return list(found.values())[:12]
+
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results = await asyncio.gather(
-            fetch_archive(session), fetch_openverse(session), return_exceptions=True
+        archive_results, openverse_results, catalog_results = await asyncio.gather(
+            fetch_archive(session), fetch_openverse(session), fetch_itunes(session),
+            return_exceptions=True
         )
 
     items = []
-    lines = [f"🎵 **Archivos descargables para: {query}**"]
+    lines = [f"🎵 **Resultados musicales para: {query}**"]
     if isinstance(openverse_results, list):
         items.extend(openverse_results)
         if openverse_results:
@@ -258,10 +293,34 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         log.warning("Internet Archive falló: %s", archive_results)
         lines.append("\n**Internet Archive:** catálogo temporalmente no disponible.")
 
-    if items:
-        lines.append("\nPulsa el botón del audio que quieras recibir como archivo adjunto en Discord.")
+    if isinstance(catalog_results, list):
+        if catalog_results:
+            lines.append("\n**Apple Music / iTunes — catálogo y enlaces oficiales**")
+            for track in catalog_results:
+                details = [track["artist"]]
+                if track.get("album"):
+                    details.append(track["album"])
+                if track.get("year"):
+                    details.append(track["year"])
+                if track.get("duration_ms"):
+                    seconds = track["duration_ms"] // 1000
+                    details.append(f"{seconds // 60}:{seconds % 60:02d}")
+                lines.append(
+                    f'• **{track["title"]}** — {" · ".join(details)} · '
+                    f'[Abrir enlace oficial]({track["url"]})'
+                )
+        else:
+            lines.append("\n**Apple Music / iTunes:** no encontré coincidencias en el catálogo.")
     else:
-        lines.append("\nNo encontré archivos que pueda descargar y compartir legalmente para esa búsqueda.")
+        log.warning("El catálogo de Apple no está disponible: %s", catalog_results)
+        lines.append("\n**Apple Music / iTunes:** catálogo temporalmente no disponible.")
+
+    if items:
+        lines.append("\nPulsa el botón verde del audio con licencia compatible para recibirlo como mensaje de voz reproducible.")
+    if not items and not (isinstance(catalog_results, list) and catalog_results):
+        lines.append("\nNo encontré resultados en las fuentes consultadas para esa búsqueda.")
+    elif not items:
+        lines.append("\nEstos resultados son enlaces oficiales; no son archivos de audio descargables desde MizuMusic.")
     return "\n".join(lines), items
 
 
