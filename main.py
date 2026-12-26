@@ -446,7 +446,7 @@ class ArchiveDownloadButton(discord.ui.Button):
         identifier = str(item.get("identifier") or "")
         title = str(item.get("title") or identifier)
         super().__init__(
-            label=("▶️ Enviar al chat: " + title)[:80],
+            label=("▶️ Reproducir aquí: " + title)[:80],
             style=discord.ButtonStyle.success,
             custom_id="mizumusic:archive:" + identifier[:65],
         )
