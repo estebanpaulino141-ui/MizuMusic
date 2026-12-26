@@ -382,9 +382,8 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         return list(found.values())[:12]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results, audius_results, catalog_results, youtube_results = await asyncio.gather(
-            fetch_archive(session), fetch_openverse(session), fetch_audius(session), fetch_itunes(session),
-            fetch_youtube(session), return_exceptions=True
+        archive_results, openverse_results = await asyncio.gather(
+            fetch_archive(session), fetch_openverse(session), return_exceptions=True
         )
 
     items = []
@@ -419,69 +418,11 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         log.warning("Internet Archive falló: %s", archive_results)
         lines.append("\n**Internet Archive:** catálogo temporalmente no disponible.")
 
-    if isinstance(audius_results, list):
-        if audius_results:
-            lines.append("\n**Audius — catálogo musical y escucha oficial**")
-            for track in audius_results:
-                details = [track["artist"]]
-                if track.get("genre"):
-                    details.append(track["genre"])
-                if track.get("duration"):
-                    seconds = track["duration"]
-                    details.append(f"{seconds // 60}:{seconds % 60:02d}")
-                lines.append(
-                    f'• **{track["title"]}** — {" · ".join(details)} · '
-                    f'[Escuchar en Audius]({track["url"]})'
-                )
-                items.append(track)
-        else:
-            lines.append("\n**Audius:** no encontré coincidencias en su catálogo.")
-    else:
-        log.warning("Audius falló: %s", audius_results)
-        lines.append("\n**Audius:** catálogo temporalmente no disponible.")
-
-    if isinstance(catalog_results, list):
-        if catalog_results:
-            lines.append("\n**Apple Music / iTunes — catálogo y enlaces oficiales**")
-            for track in catalog_results:
-                details = [track["artist"]]
-                if track.get("album"):
-                    details.append(track["album"])
-                if track.get("year"):
-                    details.append(track["year"])
-                if track.get("duration_ms"):
-                    seconds = track["duration_ms"] // 1000
-                    details.append(f"{seconds // 60}:{seconds % 60:02d}")
-                lines.append(
-                    f'• **{track["title"]}** — {" · ".join(details)} · '
-                    f'[Abrir enlace oficial]({track["url"]})'
-                )
-                items.append({**track, "_provider": "apple"})
-        else:
-            lines.append("\n**Apple Music / iTunes:** no encontré coincidencias en el catálogo.")
-    else:
-        log.warning("El catálogo de Apple no está disponible: %s", catalog_results)
-        lines.append("\n**Apple Music / iTunes:** catálogo temporalmente no disponible.")
-
-    if isinstance(youtube_results, list):
-        if youtube_results:
-            lines.append("\\n**YouTube:** encontré vídeos; aparecerán debajo en tarjetas con miniatura y botón para abrirlos.")
-            items.extend(youtube_results)
-        else:
-            lines.append("\\n**YouTube:** no encontré vídeos para esa búsqueda.")
-    elif youtube_results is None:
-        lines.append("\\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
-    else:
-        log.warning("YouTube Search falló: %s", youtube_results)
-        lines.append("\\n**YouTube:** catálogo temporalmente no disponible.")
-
     playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
     if playable_items:
-        lines.append("\nPulsa **▶️ Reproducir aquí** para recibir un audio con licencia compatible como mensaje de voz.")
-    if isinstance(catalog_results, list) and catalog_results:
-        lines.append("\nEn cada resultado de Apple puedes abrir la fuente oficial o buscar una versión de audio disponible para enviar al chat.")
+        lines.append("\nPulsa el botón **▶️ Reproducir aquí** para recibir el audio directamente en este chat.")
     if not items:
-        lines.append("\nNo encontré resultados en las fuentes consultadas para esa búsqueda.")
+        lines.append("\nNo encontré audios descargables con licencia compatible para esa búsqueda. No te enviaré enlaces a páginas externas.")
     return "\n".join(lines), items
 
 
@@ -877,31 +818,12 @@ class MusicResultsView(discord.ui.View):
         super().__init__(timeout=1800)
         for item in items:
             provider = item.get("_provider")
-            if provider == "youtube":
-                continue  # Se muestran en tarjetas con miniatura.
-            elif provider == "openverse":
+            if provider == "openverse":
                 if len(self.children) < 25:
                     self.add_item(OpenverseDownloadButton(item))
             elif provider == "archive":
                 if len(self.children) < 25:
                     self.add_item(ArchiveDownloadButton(item))
-            elif provider == "audius" and len(self.children) < 25:
-                url = str(item.get("url") or "")
-                if url.startswith("https://audius.co/"):
-                    self.add_item(discord.ui.Button(
-                        label=("🎧 Audius: " + str(item.get("title") or "Escuchar"))[:80],
-                        style=discord.ButtonStyle.link,
-                        url=url,
-                    ))
-            elif provider == "apple" and len(self.children) <= 23:
-                url = str(item.get("url") or "")
-                if url.startswith("https://"):
-                    self.add_item(discord.ui.Button(
-                        label="🎧 Abrir oficial",
-                        style=discord.ButtonStyle.link,
-                        url=url,
-                    ))
-                    self.add_item(AppleSearchFreeButton(item))
             if len(self.children) >= 25:
                 break
 
@@ -1034,7 +956,6 @@ async def on_message(message: discord.Message) -> None:
             result, audio_items = await safe_search_music(music_query)
         view = MusicResultsView(audio_items) if audio_items else None
         await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True, view=view)
-        await send_youtube_cards(message.channel, audio_items)
         return
 
     if len(question) > 4000:
@@ -1058,57 +979,20 @@ async def on_message(message: discord.Message) -> None:
 
 @bot.command(name='funk', aliases=['funkreciente', 'funknuevo'])
 async def funk_reciente(ctx: commands.Context) -> None:
-    """Muestra los lanzamientos Funk más recientes disponibles en Audius."""
-    import aiohttp
-    from urllib.parse import urlencode
-
-    progress = await ctx.reply("🪩 Buscando los Funk más recientes en Audius...")
-    timeout = aiohttp.ClientTimeout(total=12, connect=4, sock_read=8)
-    params = urlencode({
-        "genre": "Funk",
-        "sort_method": "recent",
-        "limit": 12,
-        "only_downloadable": "true",
-    })
-    url = f"https://discoveryprovider.audius.co/v1/tracks/search?{params}"
-    request_headers = {"User-Agent": "MizuMusic/1.2"}
-    api_key = os.getenv("AUDIUS_API_KEY")
-    if api_key:
-        request_headers["x-api-key"] = api_key
-
+    """Busca audios Funk descargables y los envía directamente al chat."""
+    progress = await ctx.reply("🪩 Buscando audios Funk que pueda enviarte directamente...")
+    async with ctx.typing():
+        resultado, audio_items = await safe_search_music("funk")
+    view = MusicResultsView(audio_items) if audio_items else None
     try:
-        async with ctx.typing():
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=request_headers) as response:
-                    response.raise_for_status()
-                    payload = await response.json(content_type=None)
-        tracks = payload.get("data", [])
-        lines = [
-            "🪩 **Funk reciente — Audius**",
-            "Ordenado por publicaciones recientes; solo pistas marcadas como descargables."
-        ]
-        count = 0
-        for track in tracks:
-            title = str(track.get("title") or "Sin título").strip()
-            user = track.get("user") or {}
-            artist = str(user.get("name") or user.get("handle") or "Artista no indicado").strip()
-            permalink = str(track.get("permalink") or "").strip()
-            if permalink.startswith("/"):
-                permalink = "https://audius.co" + permalink
-            if not permalink.startswith("https://audius.co/"):
-                continue
-            date = str(track.get("release_date") or track.get("releaseDate") or "")[:10]
-            details = f" — {artist}"
-            if date:
-                details += f" · {date}"
-            lines.append(f"• **{title}**{details}\n[Escuchar / ver descarga en Audius]({permalink})")
-            count += 1
-        if not count:
-            lines.append("No aparecieron pistas Funk descargables en esta consulta. Prueba de nuevo más tarde.")
-        await progress.edit(content="\n".join(lines)[:1900])
-    except Exception:
-        log.exception("No se pudo consultar el catálogo Funk reciente de Audius.")
-        await progress.edit(content="⚠️ Audius no respondió ahora mismo. Inténtalo de nuevo en un momento.")
+        await progress.delete()
+    except discord.HTTPException:
+        pass
+    await send_long_message(
+        ctx.channel, resultado, reply_to=ctx.message,
+        suppress_embeds=True, view=view
+    )
+
 
 @bot.command(name='buscar', aliases=['cancion', 'musica'])
 async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
@@ -1124,7 +1008,6 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     except discord.HTTPException:
         pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
-    await send_youtube_cards(ctx.channel, audio_items)
 
 
 @bot.command(name='variantes', aliases=['remixes', 'versiones'])
@@ -1141,7 +1024,6 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
     except discord.HTTPException:
         pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
-    await send_youtube_cards(ctx.channel, audio_items)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
@@ -1214,13 +1096,13 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
-        '`!funk` — ver los lanzamientos Funk recientes disponibles en Audius.\n'
+        '`!funk` — buscar audios Funk que se puedan enviar directamente.\n'
         '`!buscar <canción o artista>` — encontrar audios descargables y enviarlos al chat.\n'
         '`!variantes <canción>` — buscar variantes descargables con licencia compatible.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Busco vídeos y miniaturas en YouTube (requiere YOUTUBE_API_KEY), canciones en Audius y Apple Music, y audios con licencia compatible en Openverse e Internet Archive. YouTube aporta resultados y enlaces oficiales, no archivos de audio. Los archivos con licencia compatible pueden enviarse como mensaje de voz. No uso canales de voz ni extraigo audio de YouTube.'
+        'Busco únicamente archivos de audio descargables con licencias compatibles en Openverse e Internet Archive. Cuando encuentro uno, puedes pulsar el botón para recibirlo directamente como mensaje de voz en Discord. No envío enlaces a páginas externas ni extraigo audio de YouTube.'
     )
 
 async def main() -> None:
