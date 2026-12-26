@@ -880,11 +880,14 @@ async def send_long_message(destination, content: str, *, reply_to=None, suppres
         chunks.append(current)
     if not chunks:
         chunks = ["No hay resultados para mostrar."]
+    # Adjunta los botones al último fragmento, donde termina el listado de
+    # resultados (por ejemplo, las canciones de Apple Music).
     for index, chunk in enumerate(chunks):
+        chunk_view = view if index == len(chunks) - 1 else None
         if index == 0 and reply_to is not None:
-            await reply_to.reply(chunk, suppress_embeds=suppress_embeds, view=view)
+            await reply_to.reply(chunk, suppress_embeds=suppress_embeds, view=chunk_view)
         else:
-            await destination.send(chunk, suppress_embeds=suppress_embeds, view=view if index == 0 else None)
+            await destination.send(chunk, suppress_embeds=suppress_embeds, view=chunk_view)
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
