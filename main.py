@@ -329,6 +329,118 @@ async def download_archive_audio(identifier: str) -> tuple[str, str]:
     return await asyncio.to_thread(fetch_and_download)
 
 
+
+async def send_discord_voice_message(channel_id: int, source_path: str, filename: str) -> None:
+    """Convierte un audio a OGG/Opus y lo envía como mensaje de voz nativo de Discord."""
+    import array
+    import base64
+    import tempfile
+    import aiohttp
+
+    ffmpeg = os.getenv("FFMPEG_PATH", "ffmpeg")
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".ogg")
+    ogg_path = handle.name
+    handle.close()
+
+    try:
+        convert = await asyncio.create_subprocess_exec(
+            ffmpeg, "-y", "-v", "error", "-i", source_path, "-vn",
+            "-ac", "1", "-ar", "48000", "-c:a", "libopus",
+            "-b:a", "32k", "-application", "voip", "-f", "ogg", ogg_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, error = await convert.communicate()
+        if convert.returncode != 0:
+            raise RuntimeError(
+                "FFmpeg no pudo convertir el audio: "
+                + error.decode("utf-8", errors="replace")[-800:]
+            )
+
+        decode = await asyncio.create_subprocess_exec(
+            ffmpeg, "-v", "error", "-i", ogg_path,
+            "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "48000",
+            "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        peaks = []
+        total_samples = 0
+        assert decode.stdout is not None
+        while True:
+            chunk = await decode.stdout.read(9600)
+            if not chunk:
+                break
+            usable = len(chunk) - (len(chunk) % 2)
+            if not usable:
+                continue
+            samples = array.array("h")
+            samples.frombytes(chunk[:usable])
+            if os.sys.byteorder != "little":
+                samples.byteswap()
+            if samples:
+                peaks.append(max(abs(value) for value in samples))
+                total_samples += len(samples)
+
+        return_code = await decode.wait()
+        if return_code != 0 or total_samples == 0:
+            raise RuntimeError("No pude leer el audio convertido para preparar el reproductor.")
+
+        duration = total_samples / 48000
+        if duration > 1200:
+            raise ValueError("El audio supera el límite de 20 minutos para un mensaje de voz.")
+
+        # Discord admite como máximo 256 muestras de forma de onda.
+        if len(peaks) > 256:
+            reduced = []
+            for index in range(256):
+                left = index * len(peaks) // 256
+                right = max(left + 1, (index + 1) * len(peaks) // 256)
+                reduced.append(max(peaks[left:right]))
+            peaks = reduced
+        waveform = bytes(max(0, min(255, round(value * 255 / 32767))) for value in peaks)
+        waveform_b64 = base64.b64encode(waveform).decode("ascii")
+
+        safe_name = os.path.splitext(os.path.basename(filename))[0][:80] or "audio"
+        voice_filename = safe_name + ".ogg"
+        with open(ogg_path, "rb") as audio_file:
+            audio_data = audio_file.read()
+
+        payload = {
+            "flags": 8192,
+            "attachments": [{
+                "id": 0,
+                "filename": voice_filename,
+                "duration_secs": round(duration, 3),
+                "waveform": waveform_b64,
+            }],
+        }
+        form = aiohttp.FormData()
+        form.add_field("payload_json", json.dumps(payload))
+        form.add_field(
+            "files[0]", audio_data, filename=voice_filename, content_type="audio/ogg"
+        )
+        headers = {"Authorization": f"Bot {DISCORD_TOKEN}"}
+        timeout = aiohttp.ClientTimeout(total=90, connect=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                data=form,
+                headers=headers,
+            ) as response:
+                if response.status not in (200, 201):
+                    details = await response.text()
+                    raise RuntimeError(
+                        f"Discord rechazó el mensaje de voz ({response.status}): {details[:700]}"
+                    )
+        log.info("Mensaje de voz enviado: %s (%.2f s)", voice_filename, duration)
+    finally:
+        try:
+            os.remove(ogg_path)
+        except OSError:
+            pass
+
+
 class ArchiveDownloadButton(discord.ui.Button):
     def __init__(self, item: dict):
         identifier = str(item.get("identifier") or "")
@@ -346,12 +458,14 @@ class ArchiveDownloadButton(discord.ui.Button):
         try:
             path, filename = await download_archive_audio(self.identifier)
             await interaction.followup.send(
-                content=f"🎧 **{filename}** — aquí tienes el archivo adjunto.",
-                file=discord.File(path, filename=filename),
+                f"🎵 **{filename}** — preparando reproductor de voz integrado..."
             )
+            await send_discord_voice_message(interaction.channel_id, path, filename)
         except Exception as exc:
-            log.exception("No se pudo enviar el audio de Internet Archive.")
-            await interaction.followup.send(f"⚠️ No pude enviar ese audio: {exc}", ephemeral=True)
+            log.exception("No se pudo enviar el mensaje de voz de Internet Archive.")
+            await interaction.followup.send(
+                f"⚠️ No pude crear el reproductor de audio: {exc}", ephemeral=True
+            )
         finally:
             if path:
                 try:
@@ -409,7 +523,7 @@ class OpenverseDownloadButton(discord.ui.Button):
     def __init__(self, item: dict):
         title = str(item.get("title") or "Audio")
         super().__init__(
-            label=("⬇️ " + title)[:80],
+            label=("▶️ Reproducir aquí: " + title)[:80],
             style=discord.ButtonStyle.success,
             custom_id="mizumusic:openverse:" + str(item.get("identifier") or "")[:65],
         )
@@ -421,16 +535,16 @@ class OpenverseDownloadButton(discord.ui.Button):
         try:
             path, filename = await download_openverse_audio(self.item)
             attribution = (
-                f"🎧 **{filename}** — {self.item.get('creator') or 'Creador no indicado'} "
+                f"🎵 **{filename}** — {self.item.get('creator') or 'Creador no indicado'} "
                 f"· Licencia CC {str(self.item.get('license') or '').upper()}."
             )
-            await interaction.followup.send(
-                content=attribution,
-                file=discord.File(path, filename=filename),
-            )
+            await interaction.followup.send(attribution)
+            await send_discord_voice_message(interaction.channel_id, path, filename)
         except Exception as exc:
-            log.exception("No se pudo enviar el audio de Openverse.")
-            await interaction.followup.send(f"⚠️ No pude enviar ese audio: {exc}", ephemeral=True)
+            log.exception("No se pudo enviar el mensaje de voz de Openverse.")
+            await interaction.followup.send(
+                f"⚠️ No pude crear el reproductor de audio: {exc}", ephemeral=True
+            )
         finally:
             if path:
                 try:
@@ -629,7 +743,7 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
-    """Envía al chat un audio de Internet Archive con licencia compatible."""
+    """Envía un mensaje de voz reproducible directamente en el chat."""
     async with ctx.typing():
         try:
             path, filename = await download_archive_audio(identificador.strip())
@@ -645,10 +759,11 @@ async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
             return
 
     try:
-        await ctx.reply(
-            content=f"🎧 **{filename}** — audio adjunto. Puedes reproducirlo directamente en este chat.",
-            file=discord.File(path, filename=filename),
-        )
+        await ctx.reply(f"🎵 **{filename}** — preparando reproductor integrado...")
+        await send_discord_voice_message(ctx.channel.id, path, filename)
+    except Exception as exc:
+        log.exception("No se pudo enviar el mensaje de voz.")
+        await ctx.reply(f"⚠️ No pude crear el reproductor de audio: {exc}")
     finally:
         try:
             os.remove(path)
@@ -702,7 +817,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Busco archivos de audio en Openverse e Internet Archive. Pulsa el botón para recibir el archivo adjunto en este chat; Discord mostrará su reproductor cuando el formato sea compatible. No uso canales de voz ni extraigo audio de YouTube.'
+        'Busco archivos de audio en Openverse e Internet Archive. Pulsa el botón para recibir un mensaje de voz reproducible directamente en el chat. No uso canales de voz ni extraigo audio de YouTube.'
     )
 
 async def main() -> None:
