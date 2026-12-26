@@ -175,13 +175,13 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             thumbnail = ((thumbs.get("high") or {}).get("url") or (thumbs.get("medium") or {}).get("url") or (thumbs.get("default") or {}).get("url") or "")
             results.append({"_provider":"youtube","identifier":video_id,"title":title,"artist":str(snippet.get("channelTitle") or "Canal no indicado"),"url":f"https://www.youtube.com/watch?v={video_id}","thumbnail":thumbnail if thumbnail.startswith("https://") else "","published":str(snippet.get("publishedAt") or "")[:10]})
         query_tokens = {
-            token.casefold() for token in re.findall(r"[\\w]+", clean_query, flags=re.UNICODE)
+            token.casefold() for token in re.findall(r"[\w]+", clean_query, flags=re.UNICODE)
             if len(token) > 1
         }
         def relevance(video):
             title = str(video.get("title") or "").casefold()
             title_tokens = {
-                token.casefold() for token in re.findall(r"[\\w]+", title, flags=re.UNICODE)
+                token.casefold() for token in re.findall(r"[\w]+", title, flags=re.UNICODE)
                 if len(token) > 1
             }
             overlap = len(query_tokens & title_tokens)
@@ -215,7 +215,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                 if (
                     identifier
                     and is_download_license(item.get("licenseurl") or "")
-                    and music_result_matches(title, creator, clean_query)
+                    and music_result_matches(title, creator, search_base)
                 ):
                     found[identifier] = item
 
