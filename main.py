@@ -100,39 +100,25 @@ async def delete_history(user_id: int) -> None:
         await connection.execute('DELETE FROM user_memory WHERE user_id = $1', user_id)
 
 async def search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
-    """Busca en paralelo con HTTP asíncrono y límites por proveedor."""
-    from difflib import SequenceMatcher
+    """Busca únicamente audios descargables con licencias compatibles."""
     from urllib.parse import urlencode
     import aiohttp
 
-    timeout = aiohttp.ClientTimeout(total=5, connect=3, sock_read=4)
-    headers = {"User-Agent": "MizuMusic/1.1"}
+    timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_read=6)
+    headers = {"User-Agent": "MizuMusic/1.2"}
+
+    if variants:
+        terms = [f'"{query}" remix', f'"{query}" slowed', f'"{query}" sped up',
+                 f'"{query}" edit', f'"{query}" nightcore']
+    else:
+        terms = [query, f"{query} audio"]
 
     async def get_json(session, url):
         async with session.get(url, headers=headers) as response:
             response.raise_for_status()
             return await response.json(content_type=None)
 
-    async def fetch_itunes(session):
-        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
-        async def one(term):
-            params = urlencode({"term": term, "entity": "song", "limit": 12, "media": "music"})
-            data = await get_json(session, f"https://itunes.apple.com/search?{params}")
-            return data.get("results", [])
-        batches = await asyncio.gather(*(one(term) for term in terms), return_exceptions=True)
-        combined = {}
-        for batch in batches:
-            if isinstance(batch, Exception):
-                log.warning("Una consulta de Apple Music falló: %s", batch)
-                continue
-            for item in batch:
-                key = str(item.get("trackId") or item.get("trackViewUrl") or "")
-                if key:
-                    combined[key] = item
-        return list(combined.values())
-
     async def fetch_archive(session):
-        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
         async def one(term):
             params = urlencode({
                 "q": f'({term}) AND mediatype:audio',
@@ -141,43 +127,53 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             }, doseq=True)
             data = await get_json(session, f"https://archive.org/advancedsearch.php?{params}")
             return data.get("response", {}).get("docs", [])
+
         batches = await asyncio.gather(*(one(term) for term in terms), return_exceptions=True)
         found = {}
         for batch in batches:
             if isinstance(batch, Exception):
-                log.warning("Consulta de Internet Archive falló: %s", batch)
+                log.warning("Internet Archive no respondió a una consulta: %s", batch)
                 continue
             for item in batch:
                 identifier = str(item.get("identifier") or "")
                 if identifier and is_download_license(item.get("licenseurl") or ""):
                     found[identifier] = item
 
-        candidates = sorted(found.values(), key=lambda x: int(x.get("downloads") or 0), reverse=True)[:8]
+        candidates = sorted(found.values(), key=lambda x: int(x.get("downloads") or 0), reverse=True)[:10]
+
         async def verify(item):
             try:
                 metadata = await get_json(session, f"https://archive.org/metadata/{item['identifier']}")
+                license_url = metadata.get("metadata", {}).get("licenseurl") or item.get("licenseurl") or ""
+                if not is_download_license(license_url):
+                    return False
                 return any(
-                    str(f.get("name", "")).lower().endswith((".mp3", ".ogg", ".oga", ".flac", ".wav"))
-                    and not f.get("private") and int(f.get("size") or 0) > 0
-                    for f in metadata.get("files", [])
+                    str(file.get("name", "")).lower().endswith((".mp3", ".ogg", ".oga", ".flac", ".wav"))
+                    and not file.get("private") and int(file.get("size") or 0) > 0
+                    for file in metadata.get("files", [])
                 )
             except Exception as exc:
                 log.warning("No pude verificar %s: %s", item.get("identifier"), exc)
                 return False
+
         checks = await asyncio.gather(*(verify(item) for item in candidates), return_exceptions=True)
-        return [item for item, ok in zip(candidates, checks) if ok is True][:6]
+        return [
+            {**item, "_provider": "archive"}
+            for item, ok in zip(candidates, checks) if ok is True
+        ][:8]
 
     async def fetch_openverse(session):
-        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
         async def one(term):
-            params = urlencode({"q": term, "page_size": 15})
+            params = urlencode({"q": term, "page_size": 20})
             data = await get_json(session, f"https://api.openverse.org/v1/audio/?{params}")
             return data.get("results", [])
+
         batches = await asyncio.gather(*(one(term) for term in terms), return_exceptions=True)
         found = {}
+        markers = ("remix", "slowed", "sped up", "speed up", "nightcore", "edit", "bootleg", "flip", "rework")
         for batch in batches:
             if isinstance(batch, Exception):
-                log.warning("Consulta de Openverse falló: %s", batch)
+                log.warning("Openverse no respondió a una consulta: %s", batch)
                 continue
             for item in batch:
                 identifier = str(item.get("id") or "")
@@ -189,94 +185,64 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                     or "creativecommons.org/publicdomain/zero/" in license_url
                     or "creativecommons.org/publicdomain/mark/" in license_url
                 )
-                if identifier and allowed and item.get("url"):
-                    found[identifier] = item
-        needle = query.casefold().strip()
-        return sorted(found.values(), key=lambda item: max(
-            SequenceMatcher(None, needle, str(item.get("title") or "").casefold()).ratio(),
-            SequenceMatcher(None, needle, f"{item.get('title') or ''} {item.get('creator') or ''}".casefold()).ratio()
-        ), reverse=True)[:6]
+                title = str(item.get("title") or "")
+                if variants and not any(marker in title.casefold() for marker in markers):
+                    continue
+                if identifier and allowed and str(item.get("url") or "").startswith("https://"):
+                    found[identifier] = {
+                        "_provider": "openverse",
+                        "identifier": identifier,
+                        "title": title or "Audio sin título",
+                        "creator": item.get("creator") or "Creador no indicado",
+                        "license": license_name,
+                        "license_url": item.get("license_url") or "",
+                        "url": item.get("url"),
+                        "foreign_landing_url": item.get("foreign_landing_url") or "",
+                    }
+        return list(found.values())[:8]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        results = await asyncio.gather(
-            fetch_itunes(session), fetch_archive(session), fetch_openverse(session),
-            return_exceptions=True
+        archive_results, openverse_results = await asyncio.gather(
+            fetch_archive(session), fetch_openverse(session), return_exceptions=True
         )
 
-    itunes_results, archive_results, openverse_results = results
-    lines = [f"🎵 **Resultados para: {query}**"]
-    found_count = 0
-
-    if not isinstance(itunes_results, Exception):
-        needle = query.casefold().strip()
-        ranked = []
-        variant_markers = ("remix", "slowed", "sped up", "speed up", "nightcore", "edit", "bootleg", "flip", "rework", "version")
-        for item in itunes_results:
-            title, artist = item.get("trackName", ""), item.get("artistName", "")
-            if variants and not any(marker in title.casefold() for marker in variant_markers):
-                continue
-            combined = f"{title} {artist}".casefold()
-            score = max(SequenceMatcher(None, needle, combined).ratio(),
-                        SequenceMatcher(None, needle, title.casefold()).ratio())
-            ranked.append((score, item))
-        ranked.sort(key=lambda pair: pair[0], reverse=True)
-        if ranked:
-            lines.append("\n**Apple Music — catálogo y versiones**")
-        for _, item in ranked[:10]:
-            title = item.get("trackName", "Título desconocido")
-            artist = item.get("artistName", "Artista desconocido")
-            apple = item.get("trackViewUrl")
-            youtube = "https://www.youtube.com/results?" + urlencode({"search_query": f"{title} {artist} remix slowed sped up"})
-            tags = [label for word, label in [("remix", "Remix"), ("slowed", "Slowed"), ("sped up", "Sped up"), ("nightcore", "Nightcore"), ("edit", "Edit"), ("cover", "Cover"), ("funk", "Funk")] if word in title.casefold()]
-            line = f"• **{title}** — {artist}" + (f" [{', '.join(tags)}]" if tags else "")
-            if apple:
-                line += f" · [Escuchar — solo enlace]({apple})"
-            line += f" · [Buscar más versiones]({youtube})"
-            lines.append(line)
-            found_count += 1
-    elif isinstance(itunes_results, Exception):
-        log.warning("Apple Music no disponible: %s", itunes_results)
-        lines.append("\n**Apple Music:** catálogo temporalmente no disponible.")
-
-    if not isinstance(openverse_results, Exception):
+    items = []
+    lines = [f"🎵 **Archivos descargables para: {query}**"]
+    if isinstance(openverse_results, list):
+        items.extend(openverse_results)
         if openverse_results:
-            lines.append("\n**Audio con licencias abiertas — Openverse**")
+            lines.append("\\n**Openverse — audios con licencia compatible**")
             for item in openverse_results:
-                title = item.get("title") or "Audio sin título"
-                creator = item.get("creator") or "Creador no indicado"
-                details = f"• **{title}** — {creator} · Licencia {str(item.get('license') or '').upper()}"
-                if item.get("url"):
-                    details += f" · [Abrir audio]({item['url']})"
-                if item.get("foreign_landing_url"):
-                    details += f" · [Publicación original]({item['foreign_landing_url']})"
-                if item.get("license_url"):
-                    details += f" · [Licencia]({item['license_url']})"
-                lines.append(details + "\n  _Comprueba la publicación original y atribuye al creador._")
-                found_count += 1
+                lines.append(
+                    f"• **{item['title']}** — {item['creator']} · "
+                    f"CC {item['license'].upper()} · botón para enviar el audio al chat."
+                )
         else:
-            lines.append("\n**Openverse:** no encontré coincidencias con licencia compatible.")
+            lines.append("\\n**Openverse:** no encontré audios descargables con licencia compatible.")
     else:
-        log.warning("Openverse no disponible: %s", openverse_results)
-        lines.append("\n**Openverse:** catálogo temporalmente no disponible.")
+        log.warning("Openverse falló: %s", openverse_results)
+        lines.append("\\n**Openverse:** catálogo temporalmente no disponible.")
 
-    if not isinstance(archive_results, Exception):
+    if isinstance(archive_results, list):
+        items.extend(archive_results)
         if archive_results:
-            lines.append("\n**Archivos de audio compartibles — Internet Archive**")
+            lines.append("\\n**Internet Archive — archivos verificados**")
             for item in archive_results:
-                identifier = item.get("identifier", "")
-                title = item.get("title") or identifier
-                creator = item.get("creator") or "Creador no indicado"
-                lines.append(f"• **{title}** — {creator}\n  `!descargar {identifier}` — enviar al chat\n  `!reproducir {identifier}` — canal de voz\n  [Ver publicación y licencia](https://archive.org/details/{identifier})")
-                found_count += 1
+                lines.append(
+                    f"• **{item.get('title') or item.get('identifier')}** — "
+                    f"{item.get('creator') or 'Creador no indicado'} · botón para enviar el audio al chat."
+                )
         else:
-            lines.append("\n**Archivos descargables:** no encontré publicaciones con licencia compatible y audio disponible.")
+            lines.append("\\n**Internet Archive:** no encontré publicaciones descargables con licencia compatible.")
     else:
-        log.warning("Internet Archive no disponible: %s", archive_results)
-        lines.append("\n**Archivos descargables:** Internet Archive no respondió a tiempo; los otros resultados siguen disponibles.")
+        log.warning("Internet Archive falló: %s", archive_results)
+        lines.append("\\n**Internet Archive:** catálogo temporalmente no disponible.")
 
-    if not found_count:
-        lines.append("No encontré coincidencias en estos catálogos. Prueba con el título o artista exactos.")
-    return "\n".join(lines), (archive_results if isinstance(archive_results, list) else [])
+    if items:
+        lines.append("\\nPulsa el botón del audio que quieras recibir como archivo adjunto en Discord.")
+    else:
+        lines.append("\\nNo encontré archivos que pueda descargar y compartir legalmente para esa búsqueda.")
+    return "\\n".join(lines), items
 
 
 async def safe_search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
@@ -369,9 +335,9 @@ class ArchiveDownloadButton(discord.ui.Button):
         identifier = str(item.get("identifier") or "")
         title = str(item.get("title") or identifier)
         super().__init__(
-            label=("🎧 " + title)[:80],
+            label=("⬇️ " + title)[:80],
             style=discord.ButtonStyle.primary,
-            custom_id="mizumusic:download:" + identifier[:70],
+            custom_id="mizumusic:archive:" + identifier[:65],
         )
         self.identifier = identifier
 
@@ -381,15 +347,91 @@ class ArchiveDownloadButton(discord.ui.Button):
         try:
             path, filename = await download_archive_audio(self.identifier)
             await interaction.followup.send(
-                content=f"🎧 **{filename}** — audio adjunto en este chat.",
+                content=f"🎧 **{filename}** — aquí tienes el archivo adjunto.",
                 file=discord.File(path, filename=filename),
             )
         except Exception as exc:
-            log.exception("No se pudo enviar el audio seleccionado.")
-            await interaction.followup.send(
-                f"⚠️ No pude enviar ese audio: {exc}",
-                ephemeral=True,
+            log.exception("No se pudo enviar el audio de Internet Archive.")
+            await interaction.followup.send(f"⚠️ No pude enviar ese audio: {exc}", ephemeral=True)
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    log.warning("No se pudo eliminar el archivo temporal %s", path)
+
+
+async def download_openverse_audio(item: dict) -> tuple[str, str]:
+    """Descarga audio de Openverse solo con licencia abierta permitida."""
+    import tempfile
+    from urllib.parse import urlparse
+    import aiohttp
+
+    license_name = str(item.get("license") or "").lower()
+    license_url = str(item.get("license_url") or "").lower()
+    allowed = license_name in {"by", "by-sa", "cc0", "pdm"} and (
+        "creativecommons.org/licenses/by/" in license_url
+        or "creativecommons.org/licenses/by-sa/" in license_url
+        or "creativecommons.org/publicdomain/zero/" in license_url
+        or "creativecommons.org/publicdomain/mark/" in license_url
+    )
+    media_url = str(item.get("url") or "")
+    if not allowed or urlparse(media_url).scheme != "https":
+        raise PermissionError("La licencia o la dirección del audio no pasó la verificación.")
+
+    max_bytes = int(float(os.getenv("MAX_AUDIO_MB", "8")) * 1024 * 1024)
+    timeout = aiohttp.ClientTimeout(total=45, connect=8, sock_read=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "MizuMusic/1.2"}) as session:
+        async with session.get(media_url) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").lower()
+            if not (content_type.startswith("audio/") or any(
+                media_url.lower().split("?")[0].endswith(ext)
+                for ext in (".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a")
+            )):
+                raise ValueError("El servidor no entregó un archivo de audio reconocible.")
+            data = await response.content.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise OverflowError(f"El audio supera el límite de {max_bytes // (1024 * 1024)} MB.")
+
+    title = re.sub(r'[\\/:*?"<>|]+', "_", str(item.get("title") or "audio"))[:70].strip(" ._") or "audio"
+    extension = next((ext for ext in (".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a")
+                      if media_url.lower().split("?")[0].endswith(ext)), ".mp3")
+    filename = title + extension
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=extension)
+    try:
+        handle.write(data)
+        return handle.name, filename
+    finally:
+        handle.close()
+
+
+class OpenverseDownloadButton(discord.ui.Button):
+    def __init__(self, item: dict):
+        title = str(item.get("title") or "Audio")
+        super().__init__(
+            label=("⬇️ " + title)[:80],
+            style=discord.ButtonStyle.success,
+            custom_id="mizumusic:openverse:" + str(item.get("identifier") or "")[:65],
+        )
+        self.item = item
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        path = None
+        try:
+            path, filename = await download_openverse_audio(self.item)
+            attribution = (
+                f"🎧 **{filename}** — {self.item.get('creator') or 'Creador no indicado'} "
+                f"· Licencia CC {str(self.item.get('license') or '').upper()}."
             )
+            await interaction.followup.send(
+                content=attribution,
+                file=discord.File(path, filename=filename),
+            )
+        except Exception as exc:
+            log.exception("No se pudo enviar el audio de Openverse.")
+            await interaction.followup.send(f"⚠️ No pude enviar ese audio: {exc}", ephemeral=True)
         finally:
             if path:
                 try:
@@ -402,8 +444,9 @@ class MusicResultsView(discord.ui.View):
     def __init__(self, items: list[dict]):
         super().__init__(timeout=1800)
         for item in items[:25]:
-            identifier = str(item.get("identifier") or "")
-            if identifier:
+            if item.get("_provider") == "openverse":
+                self.add_item(OpenverseDownloadButton(item))
+            elif item.get("_provider") == "archive":
                 self.add_item(ArchiveDownloadButton(item))
 
 
@@ -643,7 +686,7 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
-    progress = await ctx.reply("🔎 Estoy buscando canciones y versiones...")
+    progress = await ctx.reply("🔎 Buscando archivos de audio descargables...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta)
     view = MusicResultsView(audio_items) if audio_items else None
@@ -659,7 +702,7 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
-    progress = await ctx.reply("🔎 Estoy buscando variantes...")
+    progress = await ctx.reply("🔎 Buscando variantes descargables...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta, variants=True)
     view = MusicResultsView(audio_items) if audio_items else None
@@ -667,8 +710,6 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
         await progress.delete()
     except discord.HTTPException:
         pass
-    if "**Apple Music — variantes encontradas**" not in resultado:
-        resultado += "\\n\\nNo encontré variantes verificables en Apple Music. Puedes revisar esta búsqueda externa: " + "https://www.youtube.com/results?search_query=" + __import__("urllib.parse", fromlist=["quote_plus"]).quote_plus(consulta + " remix slowed sped up edit")
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
@@ -831,14 +872,14 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
-        '`!buscar <canción o artista>` — encontrar originales y variantes.\n'
-        '`!variantes <canción>` — buscar remixes, slowed, sped up y edits.\n'
+        '`!buscar <canción o artista>` — encontrar audios descargables y enviarlos al chat.\n'
+        '`!variantes <canción>` — buscar variantes descargables con licencia compatible.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!reproducir <identificador>` — reproducir en tu canal de voz.\n'
         '`!cola`, `!saltar`, `!pausar`, `!reanudar`, `!detener`, `!salir` — controles de música.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Puedo buscar canciones y variantes en Apple Music e Internet Archive. Las descargas solo se permiten cuando la publicación declara una licencia compatible; no extraigo audio de YouTube.'
+        'Busco archivos de audio en Openverse e Internet Archive. Los botones envían el archivo directamente al chat cuando la licencia permite compartirlo; no extraigo audio de YouTube.'
     )
 
 async def main() -> None:
