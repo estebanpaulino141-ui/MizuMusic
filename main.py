@@ -454,7 +454,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             duration = int(item.get("duration") or 0)
             minutes, seconds = divmod(duration, 60)
             genre = f" · {item.get('genre')}" if item.get("genre") else ""
-            lines.append(f"• **{item['title']}** — {item['artist']} · {minutes}:{seconds:02d}{genre} · escucha disponible en Audius.")
+            lines.append(f"• **{item['title']}** — {item['artist']} · {minutes}:{seconds:02d}{genre} · coincidencia encontrada en Audius.")
     elif isinstance(audius_results, Exception):
         log.warning("Audius falló: %s", audius_results)
 
@@ -1154,13 +1154,13 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
-        '`!funk` — buscar audios Funk que se puedan enviar directamente.\n'
-        '`!buscar <canción o artista>` — encontrar audios descargables y enviarlos al chat.\n'
-        '`!variantes <canción>` — buscar variantes descargables con licencia compatible.\n'
+        '`!funk` — buscar funk brasileño, montagens, automotivos y phonk.\n'
+        '`!buscar <canción o artista>` — buscar canciones en varios catálogos musicales.\n'
+        '`!variantes <canción>` — buscar remixes, slowed, sped up y otras versiones.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Busco únicamente archivos de audio descargables con licencias compatibles en Openverse e Internet Archive. Cuando encuentro uno, puedes pulsar el botón para recibirlo directamente como mensaje de voz en Discord. No envío enlaces a páginas externas ni extraigo audio de YouTube.'
+        'Consulto Apple/iTunes y Audius para encontrar canciones, además de YouTube si configuras YOUTUBE_API_KEY. Openverse e Internet Archive aportan archivos que puedo adjuntar como mensaje de voz cuando su licencia lo permite. Encontrar una canción no significa que tenga permiso para redistribuirla; no extraigo audio protegido de YouTube.'
     )
 
 async def main() -> None:
