@@ -405,8 +405,13 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         return list(found.values())[:12]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results = await asyncio.gather(
-            fetch_archive(session), fetch_openverse(session), return_exceptions=True
+        archive_results, openverse_results, audius_results, itunes_results, youtube_results = await asyncio.gather(
+            fetch_archive(session),
+            fetch_openverse(session),
+            fetch_audius(session),
+            fetch_itunes(session),
+            fetch_youtube(session),
+            return_exceptions=True
         )
 
     items = []
@@ -441,11 +446,41 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         log.warning("Internet Archive falló: %s", archive_results)
         lines.append("\n**Internet Archive:** catálogo temporalmente no disponible.")
 
+    # Catálogos generales: permiten encontrar canciones comerciales y estrenos,
+    # pero sus resultados no se convierten en archivos adjuntos descargables.
+    if isinstance(audius_results, list) and audius_results:
+        lines.append("\n**Audius — canciones y remixes**")
+        for item in audius_results[:8]:
+            duration = int(item.get("duration") or 0)
+            minutes, seconds = divmod(duration, 60)
+            genre = f" · {item.get('genre')}" if item.get("genre") else ""
+            lines.append(f"• **{item['title']}** — {item['artist']} · {minutes}:{seconds:02d}{genre} · escucha disponible en Audius.")
+    elif isinstance(audius_results, Exception):
+        log.warning("Audius falló: %s", audius_results)
+
+    if isinstance(itunes_results, list) and itunes_results:
+        lines.append("\n**Catálogo musical — canciones oficiales y lanzamientos**")
+        for item in itunes_results[:10]:
+            year = f" · {item.get('year')}" if item.get("year") else ""
+            lines.append(f"• **{item['title']}** — {item['artist']}{year} · {item.get('album') or 'Álbum no indicado'}")
+    elif isinstance(itunes_results, Exception):
+        log.warning("Apple/iTunes falló: %s", itunes_results)
+
+    if isinstance(youtube_results, list) and youtube_results:
+        lines.append("\n**YouTube — coincidencias y publicaciones recientes**")
+        for item in youtube_results[:8]:
+            published = f" · publicado {item.get('published')}" if item.get("published") else ""
+            lines.append(f"• **{item['title']}** — {item['artist']}{published}")
+    elif isinstance(youtube_results, Exception):
+        log.warning("YouTube Search falló: %s", youtube_results)
+
     playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
     if playable_items:
-        lines.append("\nPulsa el botón **▶️ Reproducir aquí** para recibir el audio directamente en este chat.")
-    if not items:
-        lines.append("\nNo encontré audios descargables con licencia compatible para esa búsqueda. No te enviaré enlaces a páginas externas.")
+        lines.append("\nPulsa **▶️ Reproducir aquí** para recibir directamente los archivos autorizados como mensaje de voz.")
+    if not items and not (audius_results or itunes_results or youtube_results):
+        lines.append("\nNo encontré coincidencias en los catálogos consultados. Prueba con el título y el artista.")
+    elif not playable_items:
+        lines.append("\nEncontré coincidencias musicales, pero no un archivo que pueda adjuntar legalmente. No voy a inventar una descarga.")
     return "\n".join(lines), items
 
 
