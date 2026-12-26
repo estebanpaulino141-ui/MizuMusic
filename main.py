@@ -250,6 +250,57 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                     }
         return list(found.values())[:8]
 
+    async def fetch_audius(session):
+        """Busca canciones en Audius y devuelve enlaces para escucharlas en su plataforma."""
+        search_terms = [clean_query]
+        if variants:
+            search_terms.extend([f"{clean_query} remix", f"{clean_query} slowed", f"{clean_query} sped up"])
+        search_terms = list(dict.fromkeys(term for term in search_terms if term))[:4]
+
+        async def one(term):
+            params = urlencode({"query": term, "limit": 8, "sort_method": "relevant"})
+            url = f"https://discoveryprovider.audius.co/v1/tracks/search?{params}"
+            request_headers = dict(headers)
+            api_key = os.getenv("AUDIUS_API_KEY")
+            if api_key:
+                request_headers["x-api-key"] = api_key
+            async with session.get(url, headers=request_headers) as response:
+                response.raise_for_status()
+                data = await response.json(content_type=None)
+                return data.get("data", [])
+
+        batches = await asyncio.gather(*(one(term) for term in search_terms), return_exceptions=True)
+        found = {}
+        for batch in batches:
+            if isinstance(batch, Exception):
+                log.warning("Audius no respondió a una consulta: %s", batch)
+                continue
+            for track in batch:
+                track_id = str(track.get("id") or "")
+                title = str(track.get("title") or "").strip()
+                user = track.get("user") or {}
+                artist = str(user.get("name") or user.get("handle") or "Artista no indicado").strip()
+                permalink = str(track.get("permalink") or "").strip()
+                if not track_id or not title or not permalink:
+                    continue
+                if permalink.startswith("https://"):
+                    track_url = permalink
+                else:
+                    track_url = "https://audius.co/" + permalink.lstrip("/")
+                if not track_url.startswith("https://audius.co/"):
+                    continue
+                found[track_id] = {
+                    "_provider": "audius",
+                    "identifier": track_id,
+                    "title": title,
+                    "artist": artist,
+                    "url": track_url,
+                    "duration": int(track.get("duration") or 0),
+                    "genre": str(track.get("genre") or ""),
+                    "plays": int(track.get("play_count") or 0),
+                }
+        return sorted(found.values(), key=lambda item: item.get("plays", 0), reverse=True)[:8]
+
     async def fetch_itunes(session):
         """Busca canciones en el catálogo público de Apple; devuelve enlaces, no archivos de audio."""
         search_terms = [clean_query]
@@ -285,8 +336,8 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         return list(found.values())[:12]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results, catalog_results = await asyncio.gather(
-            fetch_archive(session), fetch_openverse(session), fetch_itunes(session),
+        archive_results, openverse_results, audius_results, catalog_results = await asyncio.gather(
+            fetch_archive(session), fetch_openverse(session), fetch_audius(session), fetch_itunes(session),
             return_exceptions=True
         )
 
@@ -321,6 +372,27 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     else:
         log.warning("Internet Archive falló: %s", archive_results)
         lines.append("\n**Internet Archive:** catálogo temporalmente no disponible.")
+
+    if isinstance(audius_results, list):
+        if audius_results:
+            lines.append("\\n**Audius — catálogo musical y escucha oficial**")
+            for track in audius_results:
+                details = [track["artist"]]
+                if track.get("genre"):
+                    details.append(track["genre"])
+                if track.get("duration"):
+                    seconds = track["duration"]
+                    details.append(f"{seconds // 60}:{seconds % 60:02d}")
+                lines.append(
+                    f'• **{track["title"]}** — {" · ".join(details)} · '
+                    f'[Escuchar en Audius]({track["url"]})'
+                )
+                items.append(track)
+        else:
+            lines.append("\\n**Audius:** no encontré coincidencias en su catálogo.")
+    else:
+        log.warning("Audius falló: %s", audius_results)
+        lines.append("\\n**Audius:** catálogo temporalmente no disponible.")
 
     if isinstance(catalog_results, list):
         if catalog_results:
@@ -728,6 +800,14 @@ class MusicResultsView(discord.ui.View):
             elif provider == "archive":
                 if len(self.children) < 25:
                     self.add_item(ArchiveDownloadButton(item))
+            elif provider == "audius" and len(self.children) < 25:
+                url = str(item.get("url") or "")
+                if url.startswith("https://audius.co/"):
+                    self.add_item(discord.ui.Button(
+                        label=("🎧 Audius: " + str(item.get("title") or "Escuchar"))[:80],
+                        style=discord.ButtonStyle.link,
+                        url=url,
+                    ))
             elif provider == "apple" and len(self.children) <= 23:
                 url = str(item.get("url") or "")
                 if url.startswith("https://"):
@@ -994,7 +1074,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Busco archivos de audio en Openverse e Internet Archive. Pulsa el botón para recibir un mensaje de voz reproducible directamente en el chat. No uso canales de voz ni extraigo audio de YouTube.'
+        'Busco canciones en Audius y Apple Music, y audios con licencia compatible en Openverse e Internet Archive. Los enlaces de Audius se escuchan en su plataforma; los archivos con licencia compatible pueden enviarse como mensaje de voz. No uso canales de voz ni extraigo audio de YouTube.'
     )
 
 async def main() -> None:
