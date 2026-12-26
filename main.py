@@ -166,7 +166,7 @@ async def search_music(query: str) -> str:
             variant = f" [{', '.join(tags)}]" if tags else ""
             line = f"• **{title}** — {artist}{variant}"
             if apple:
-                line += f" · [Escuchar]({apple})"
+                line += f" · [Escuchar — solo enlace, no descarga]({apple})"
             line += f" · [Buscar más versiones]({youtube})"
             lines.append(line)
             found += 1
@@ -179,7 +179,7 @@ async def search_music(query: str) -> str:
             creator = item.get("creator") or "Creador no indicado"
             license_url = item.get("licenseurl") or ""
             downloadable = is_download_license(license_url)
-            status = "descarga disponible" if downloadable else "solo consultar licencia"
+            status = "DESCARGA DISPONIBLE" if downloadable else "NO DESCARGABLE desde MizuMusic (licencia no compatible o no indicada)"
             details = f"• **{title}** — {creator} ({status})"
             if downloadable:
                 details += f"\n  !reproducir {identifier} — poner en cola de voz"
@@ -190,7 +190,6 @@ async def search_music(query: str) -> str:
 
     if not found:
         lines.append("No encontré resultados en estos catálogos. Prueba con el título, artista o una variante.")
-    lines.append("\nLas descargas solo se habilitan para archivos cuya publicación declara una licencia que permite compartirlos.")
     return "\n".join(lines)
 
 
