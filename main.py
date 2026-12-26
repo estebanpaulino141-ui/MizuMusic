@@ -446,8 +446,10 @@ class MusicResultsView(discord.ui.View):
         for item in items[:25]:
             if item.get("_provider") == "openverse":
                 self.add_item(OpenverseDownloadButton(item))
+                self.add_item(VoicePlayButton(item))
             elif item.get("_provider") == "archive":
                 self.add_item(ArchiveDownloadButton(item))
+                self.add_item(VoicePlayButton(item))
 
 
 # Reproducción en canales de voz: solo archivos con licencia compatible.
@@ -533,6 +535,69 @@ async def enqueue_voice_audio(ctx: commands.Context, identifier: str) -> None:
     if worker is None or worker.done():
         music_workers[ctx.guild.id] = asyncio.create_task(music_worker(ctx.guild.id))
     await ctx.reply(f"🎶 {filename} añadida a la cola. Posición: {queue.qsize()}.")
+
+
+class VoicePlayButton(discord.ui.Button):
+    def __init__(self, item: dict):
+        super().__init__(
+            label="▶️ Escuchar en voz",
+            style=discord.ButtonStyle.primary,
+            custom_id="mizumusic:voice:" + str(item.get("identifier") or "")[:55],
+        )
+        self.item = item
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not getattr(member, "voice", None) or not member.voice or not member.voice.channel:
+            await interaction.response.send_message(
+                "Primero entra a un canal de voz del servidor y vuelve a pulsar el botón.",
+                ephemeral=True,
+            )
+            return
+
+        channel = member.voice.channel
+        permissions = channel.permissions_for(guild.me)
+        if not permissions.connect or not permissions.speak:
+            await interaction.response.send_message(
+                "Necesito los permisos Conectar y Hablar en ese canal.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        path = None
+        try:
+            if self.item.get("_provider") == "openverse":
+                path, filename = await download_openverse_audio(self.item)
+            elif self.item.get("_provider") == "archive":
+                path, filename = await download_archive_audio(str(self.item.get("identifier") or ""))
+            else:
+                raise ValueError("Proveedor de audio no compatible.")
+
+            queue = get_music_queue(guild.id)
+            await queue.put((channel.id, path, filename))
+            path = None
+            worker = music_workers.get(guild.id)
+            if worker is None or worker.done():
+                music_workers[guild.id] = asyncio.create_task(music_worker(guild.id))
+            await interaction.followup.send(
+                f"🎶 **{filename}** añadida a la cola de voz. Posición: {queue.qsize()}.",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            log.exception("No se pudo poner el audio en la cola de voz.")
+            await interaction.followup.send(
+                f"⚠️ No pude preparar ese audio para reproducirlo: {exc}",
+                ephemeral=True,
+            )
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    log.warning("No se pudo eliminar el archivo temporal %s", path)
+
 
 async def ask_gemini(user_id: int, question: str) -> str:
     history = await get_history(user_id)
