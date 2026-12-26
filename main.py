@@ -99,7 +99,7 @@ async def delete_history(user_id: int) -> None:
     async with db_pool.acquire() as connection:
         await connection.execute('DELETE FROM user_memory WHERE user_id = $1', user_id)
 
-async def search_music(query: str) -> tuple[str, list[dict]]:
+async def search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
     """Busca en paralelo con HTTP asíncrono y límites por proveedor."""
     from difflib import SequenceMatcher
     from urllib.parse import urlencode
@@ -114,7 +114,7 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
             return await response.json(content_type=None)
 
     async def fetch_itunes(session):
-        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
         async def one(term):
             params = urlencode({"term": term, "entity": "song", "limit": 12, "media": "music"})
             data = await get_json(session, f"https://itunes.apple.com/search?{params}")
@@ -132,7 +132,7 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
         return list(combined.values())
 
     async def fetch_archive(session):
-        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
         async def one(term):
             params = urlencode({
                 "q": f'({term}) AND mediatype:audio',
@@ -168,7 +168,7 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
         return [item for item, ok in zip(candidates, checks) if ok is True][:6]
 
     async def fetch_openverse(session):
-        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        terms = ([f"{query} remix", f"{query} slowed", f"{query} sped up", f"{query} edit", f"{query} nightcore"] if variants else [query, f"{query} remix", f"{query} slowed", f"{query} sped up"])
         async def one(term):
             params = urlencode({"q": term, "page_size": 15})
             data = await get_json(session, f"https://api.openverse.org/v1/audio/?{params}")
@@ -210,8 +210,11 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
     if not isinstance(itunes_results, Exception):
         needle = query.casefold().strip()
         ranked = []
+        variant_markers = ("remix", "slowed", "sped up", "speed up", "nightcore", "edit", "bootleg", "flip", "rework", "version")
         for item in itunes_results:
             title, artist = item.get("trackName", ""), item.get("artistName", "")
+            if variants and not any(marker in title.casefold() for marker in variant_markers):
+                continue
             combined = f"{title} {artist}".casefold()
             score = max(SequenceMatcher(None, needle, combined).ratio(),
                         SequenceMatcher(None, needle, title.casefold()).ratio())
@@ -276,9 +279,9 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
     return "\n".join(lines), (archive_results if isinstance(archive_results, list) else [])
 
 
-async def safe_search_music(query: str) -> tuple[str, list[dict]]:
+async def safe_search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
     try:
-        return await asyncio.wait_for(search_music(query), timeout=12)
+        return await asyncio.wait_for(search_music(query, variants=variants), timeout=12)
     except asyncio.TimeoutError:
         log.warning("La búsqueda musical completa superó el límite para %r.", query)
         return ("La búsqueda está tardando demasiado. Prueba otra vez en unos segundos; los catálogos lentos no deberían bloquear las demás fuentes.", [])
@@ -658,12 +661,14 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
         return
     progress = await ctx.reply("🔎 Estoy buscando variantes...")
     async with ctx.typing():
-        resultado, audio_items = await safe_search_music(consulta)
+        resultado, audio_items = await safe_search_music(consulta, variants=True)
     view = MusicResultsView(audio_items) if audio_items else None
     try:
         await progress.delete()
     except discord.HTTPException:
         pass
+    if "**Apple Music — variantes encontradas**" not in resultado:
+        resultado += "\\n\\nNo encontré variantes verificables en Apple Music. Puedes revisar esta búsqueda externa: " + "https://www.youtube.com/results?search_query=" + __import__("urllib.parse", fromlist=["quote_plus"]).quote_plus(consulta + " remix slowed sped up edit")
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
