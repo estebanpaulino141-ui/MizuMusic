@@ -128,7 +128,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         # menos estrictas para encontrar títulos que incluyan solo parte del nombre.
         if len(words) >= 2:
             terms.append(" ".join(words))
-        if len(words) >= 3:
+        if len(words) >= 2:
             terms.extend(words)
     # Evita repetir consultas equivalentes y limita el número de peticiones.
     terms = list(dict.fromkeys(term for term in terms if term))[:8]
