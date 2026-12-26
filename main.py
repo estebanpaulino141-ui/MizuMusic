@@ -177,8 +177,7 @@ async def search_music(query: str) -> tuple[str, list[dict]]:
         found = {}
         for batch in batches:
             if isinstance(batch, Exception):
-                log.warning("Consulta de Openverse falló: %s", batch)
-                continue
+                log.warning("Consulta de Openverse falló: %s", batch)                continue
             for item in batch:
                 identifier = str(item.get("id") or "")
                 license_name = str(item.get("license") or "").lower()
@@ -357,7 +356,6 @@ async def download_archive_audio(identifier: str) -> tuple[str, str]:    """Desc
             return handle.name, os.path.basename(filename)
         finally:
             handle.close()
-
     return await asyncio.to_thread(fetch_and_download)
 
 
@@ -513,6 +511,7 @@ async def on_ready() -> None:
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
     if isinstance(error, commands.CommandNotFound):
+        await ctx.reply("No reconozco ese comando. Escribe `!ayuda` para ver los comandos disponibles.")
         return
     if isinstance(error, commands.MissingRequiredArgument):
         await ctx.reply("Te falta escribir el nombre o dato que pide ese comando. Usa `!ayuda` para ver ejemplos.")
@@ -537,8 +536,7 @@ async def send_long_message(destination, content: str, *, reply_to=None, suppres
             line = line[limit:]
         candidate = f"{current}\n{line}" if current else line
         if len(candidate) > limit:
-            if current:
-                chunks.append(current)
+            if current:                chunks.append(current)
             current = line
         else:
             current = candidate
@@ -638,9 +636,14 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
+    progress = await ctx.reply("🔎 Estoy buscando canciones y versiones...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta)
     view = MusicResultsView(audio_items) if audio_items else None
+    try:
+        await progress.delete()
+    except discord.HTTPException:
+        pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 
@@ -649,9 +652,14 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
+    progress = await ctx.reply("🔎 Estoy buscando variantes...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music(consulta)
     view = MusicResultsView(audio_items) if audio_items else None
+    try:
+        await progress.delete()
+    except discord.HTTPException:
+        pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
@@ -717,8 +725,7 @@ async def reanudar(ctx: commands.Context) -> None:
 async def detener(ctx: commands.Context) -> None:
     if ctx.guild:
         queue = get_music_queue(ctx.guild.id)
-        while not queue.empty():
-            try:
+        while not queue.empty():            try:
                 _, path, _ = queue.get_nowait()
                 try:
                     os.remove(path)
