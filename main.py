@@ -231,11 +231,20 @@ async def search_music(query: str) -> str:
         )
         return ranked[:6]
 
+    async def provider(name: str, function):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(function), timeout=10)
+        except asyncio.TimeoutError:
+            log.warning("%s tardó demasiado; se omite esta fuente.", name)
+            return TimeoutError(f"{name} agotó el tiempo de espera")
+        except Exception as exc:
+            log.warning("Falló %s: %s", name, exc)
+            return exc
+
     itunes_results, archive_results, openverse_results = await asyncio.gather(
-        asyncio.to_thread(fetch_itunes),
-        asyncio.to_thread(fetch_archive),
-        asyncio.to_thread(fetch_openverse),
-        return_exceptions=True,
+        provider("Apple Music", fetch_itunes),
+        provider("Internet Archive", fetch_archive),
+        provider("Openverse", fetch_openverse),
     )
 
     lines = [f"🎵 **Resultados para: {query}**"]
@@ -316,6 +325,17 @@ async def search_music(query: str) -> str:
     if not found:
         lines.append("No encontré resultados en estos catálogos. Prueba con el título, artista o una variante.")
     return "\n".join(lines), (archive_results if isinstance(archive_results, list) else [])
+
+
+async def safe_search_music(query: str) -> tuple[str, list[dict]]:
+    try:
+        return await asyncio.wait_for(search_music(query), timeout=12)
+    except asyncio.TimeoutError:
+        log.warning("La búsqueda musical completa superó el límite para %r.", query)
+        return ("La búsqueda está tardando demasiado. Prueba otra vez en unos segundos.", [])
+    except Exception:
+        log.exception("Error inesperado en la búsqueda musical.")
+        return ("No pude completar la búsqueda ahora mismo. Inténtalo de nuevo en unos segundos.", [])
 
 
 def is_download_license(license_url: str) -> bool:
@@ -527,7 +547,10 @@ async def ask_gemini(user_id: int, question: str) -> str:
         for item in history
     )
     prompt = f'{SYSTEM_PROMPT}\n\nConversación anterior:\n{transcript or "(sin mensajes anteriores)"}\n\nUsuario: {question}\nMizuMusic:'
-    response = await asyncio.to_thread(gemini.models.generate_content, model=GEMINI_MODEL, contents=prompt)
+    response = await asyncio.wait_for(
+        asyncio.to_thread(gemini.models.generate_content, model=GEMINI_MODEL, contents=prompt),
+        timeout=25,
+    )
     answer = (getattr(response, 'text', None) or '').strip()
     if not answer:
         raise RuntimeError('Gemini devolvió una respuesta vacía.')
@@ -538,6 +561,20 @@ async def ask_gemini(user_id: int, question: str) -> str:
 @bot.event
 async def on_ready() -> None:
     log.info('MizuMusic está conectado como %s', bot.user)
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.reply("Te falta escribir el nombre o dato que pide ese comando. Usa `!ayuda` para ver ejemplos.")
+        return
+    if isinstance(error, commands.CommandOnCooldown):
+        await ctx.reply(f"Espera {error.retry_after:.1f} segundos antes de repetirlo.")
+        return
+    log.error("Error en el comando %s: %s", ctx.command, error, exc_info=error)
+    await ctx.reply("Tuve un problema al ejecutar ese comando. Ya quedó registrado para revisarlo.")
 
 async def send_long_message(destination, content: str, *, reply_to=None, suppress_embeds: bool = False, view=None) -> None:
     """Envía texto en fragmentos que respetan el límite de Discord."""
@@ -625,7 +662,7 @@ async def on_message(message: discord.Message) -> None:
             )
             return
         async with message.channel.typing():
-            result, audio_items = await search_music(music_query)
+            result, audio_items = await safe_search_music(music_query)
         view = MusicResultsView(audio_items) if audio_items else None
         await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True, view=view)
         return
@@ -637,6 +674,9 @@ async def on_message(message: discord.Message) -> None:
     async with message.channel.typing():
         try:
             answer = await ask_gemini(message.author.id, question)
+        except asyncio.TimeoutError:
+            await message.reply('La IA está tardando demasiado. Prueba otra vez en unos segundos.')
+            return
         except Exception:
             log.exception('Error procesando una llamada por palabra clave.')
             await message.reply('No pude responder ahora mismo. Inténtalo de nuevo en un momento.')
@@ -652,7 +692,7 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
     async with ctx.typing():
-        resultado, audio_items = await search_music(consulta)
+        resultado, audio_items = await safe_search_music(consulta)
     view = MusicResultsView(audio_items) if audio_items else None
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
@@ -663,8 +703,9 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
     async with ctx.typing():
-        resultado = await search_music(consulta)
-    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True)
+        resultado, audio_items = await safe_search_music(consulta)
+    view = MusicResultsView(audio_items) if audio_items else None
+    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
@@ -797,6 +838,9 @@ async def pregunta(ctx: commands.Context, *, texto: str) -> None:
     async with ctx.typing():
         try:
             answer = await ask_gemini(ctx.author.id, texto)
+        except asyncio.TimeoutError:
+            await ctx.reply('La IA está tardando demasiado. Prueba otra vez en unos segundos.')
+            return
         except Exception:
             log.exception('Error procesando una pregunta de Gemini.')
             await ctx.reply('No pude consultar la IA en este momento. Revisa la configuración y los registros del servidor.')
