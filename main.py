@@ -102,12 +102,12 @@ def music_result_matches(title: str, creator: str, query: str) -> bool:
     """Evita resultados ajenos: exige coincidencias reales en título o artista."""
     stop = {"the", "a", "an", "audio", "song", "official", "music", "feat", "ft"}
     query_tokens = {
-        token.casefold() for token in re.findall(r"[\\w]+", query, flags=re.UNICODE)
+        token.casefold() for token in re.findall(r"[\w]+", query, flags=re.UNICODE)
         if len(token) > 1 and token.casefold() not in stop
     }
     result_tokens = {
         token.casefold() for token in re.findall(
-            r"[\\w]+", f"{title} {creator}", flags=re.UNICODE
+            r"[\w]+", f"{title} {creator}", flags=re.UNICODE
         ) if len(token) > 1
     }
     if not query_tokens:
