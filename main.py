@@ -156,6 +156,26 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             response.raise_for_status()
             return await response.json(content_type=None)
 
+    async def fetch_youtube(session):
+        """Busca metadatos de vídeos; no descarga ni extrae su audio."""
+        api_key = os.getenv("YOUTUBE_API_KEY")
+        if not api_key:
+            log.info("YouTube Search desactivado: falta YOUTUBE_API_KEY.")
+            return None
+        params = urlencode({"part":"snippet","type":"video","maxResults":8,"q":clean_query,"key":api_key,"safeSearch":"moderate"})
+        data = await get_json(session, f"https://www.googleapis.com/youtube/v3/search?{params}")
+        results = []
+        for entry in data.get("items", []):
+            video_id = str((entry.get("id") or {}).get("videoId") or "")
+            snippet = entry.get("snippet") or {}
+            title = str(snippet.get("title") or "").strip()
+            if not video_id or not title:
+                continue
+            thumbs = snippet.get("thumbnails") or {}
+            thumbnail = ((thumbs.get("high") or {}).get("url") or (thumbs.get("medium") or {}).get("url") or (thumbs.get("default") or {}).get("url") or "")
+            results.append({"_provider":"youtube","identifier":video_id,"title":title,"artist":str(snippet.get("channelTitle") or "Canal no indicado"),"url":f"https://www.youtube.com/watch?v={video_id}","thumbnail":thumbnail if thumbnail.startswith("https://") else "","published":str(snippet.get("publishedAt") or "")[:10]})
+        return results
+
     async def fetch_archive(session):
         async def one(term):
             params = urlencode({
@@ -336,9 +356,9 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         return list(found.values())[:12]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results, audius_results, catalog_results = await asyncio.gather(
+        archive_results, openverse_results, audius_results, catalog_results, youtube_results = await asyncio.gather(
             fetch_archive(session), fetch_openverse(session), fetch_audius(session), fetch_itunes(session),
-            return_exceptions=True
+            fetch_youtube(session), return_exceptions=True
         )
 
     items = []
@@ -416,6 +436,20 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     else:
         log.warning("El catálogo de Apple no está disponible: %s", catalog_results)
         lines.append("\n**Apple Music / iTunes:** catálogo temporalmente no disponible.")
+
+    if isinstance(youtube_results, list):
+        if youtube_results:
+            lines.append("\\n**YouTube — vídeos encontrados (miniaturas y enlaces)**")
+            for video in youtube_results:
+                lines.append(f'• **{video["title"]}** — {video["artist"]} · [Ver vídeo]({video["url"]})')
+                items.append(video)
+        else:
+            lines.append("\\n**YouTube:** no encontré vídeos para esa búsqueda.")
+    elif youtube_results is None:
+        lines.append("\\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
+    else:
+        log.warning("YouTube Search falló: %s", youtube_results)
+        lines.append("\\n**YouTube:** catálogo temporalmente no disponible.")
 
     playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
     if playable_items:
@@ -789,12 +823,39 @@ class AppleSearchFreeButton(discord.ui.Button):
         )
 
 
+class YouTubeResultsView(discord.ui.View):
+    def __init__(self, items: list[dict]):
+        super().__init__(timeout=1800)
+        for item in items[:8]:
+            url = str(item.get("url") or "")
+            if url.startswith("https://www.youtube.com/watch?v="):
+                self.add_item(discord.ui.Button(label=("▶️ " + str(item.get("title") or "Ver vídeo"))[:80],style=discord.ButtonStyle.link,url=url))
+
+
+async def send_youtube_cards(destination, items: list[dict]) -> None:
+    """Muestra hasta ocho miniaturas con enlaces oficiales; no descarga audio."""
+    videos = [item for item in items if item.get("_provider") == "youtube"][:8]
+    if not videos:
+        return
+    embeds = []
+    for item in videos:
+        embed = discord.Embed(title=str(item.get("title") or "Vídeo de YouTube")[:256],url=item["url"],description=f'Canal: {item.get("artist") or "No indicado"}',color=discord.Color.red())
+        if item.get("thumbnail"):
+            embed.set_thumbnail(url=item["thumbnail"])
+        if item.get("published"):
+            embed.set_footer(text=f'Publicado: {item["published"]}')
+        embeds.append(embed)
+    await destination.send(embeds=embeds,view=YouTubeResultsView(videos))
+
+
 class MusicResultsView(discord.ui.View):
     def __init__(self, items: list[dict]):
         super().__init__(timeout=1800)
         for item in items:
             provider = item.get("_provider")
-            if provider == "openverse":
+            if provider == "youtube":
+                continue  # Se muestran en tarjetas con miniatura.
+            elif provider == "openverse":
                 if len(self.children) < 25:
                     self.add_item(OpenverseDownloadButton(item))
             elif provider == "archive":
@@ -949,6 +1010,7 @@ async def on_message(message: discord.Message) -> None:
             result, audio_items = await safe_search_music(music_query)
         view = MusicResultsView(audio_items) if audio_items else None
         await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True, view=view)
+        await send_youtube_cards(message.channel, audio_items)
         return
 
     if len(question) > 4000:
@@ -984,6 +1046,7 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     except discord.HTTPException:
         pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
+    await send_youtube_cards(ctx.channel, audio_items)
 
 
 @bot.command(name='variantes', aliases=['remixes', 'versiones'])
@@ -1000,6 +1063,7 @@ async def variantes(ctx: commands.Context, *, consulta: str) -> None:
     except discord.HTTPException:
         pass
     await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
+    await send_youtube_cards(ctx.channel, audio_items)
 
 @bot.command(name='descargar', aliases=['enviaaudio'])
 async def descargar_audio(ctx: commands.Context, *, identificador: str) -> None:
@@ -1077,7 +1141,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Busco canciones en Audius y Apple Music, y audios con licencia compatible en Openverse e Internet Archive. Los enlaces de Audius se escuchan en su plataforma; los archivos con licencia compatible pueden enviarse como mensaje de voz. No uso canales de voz ni extraigo audio de YouTube.'
+        'Busco vídeos y miniaturas en YouTube (requiere YOUTUBE_API_KEY), canciones en Audius y Apple Music, y audios con licencia compatible en Openverse e Internet Archive. YouTube aporta resultados y enlaces oficiales, no archivos de audio. Los archivos con licencia compatible pueden enviarse como mensaje de voz. No uso canales de voz ni extraigo audio de YouTube.'
     )
 
 async def main() -> None:
