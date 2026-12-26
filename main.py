@@ -112,13 +112,27 @@ def music_result_matches(title: str, creator: str, query: str) -> bool:
     }
     if not query_tokens:
         return True
+
+    # "Funk" se usa como nombre paraguas en búsquedas de edits:
+    # baile funk, funk carioca, montagem, automotivo, mandelão y phonk.
+    funk_aliases = {
+        "funk": {"funk", "brazilian", "brasileiro", "baile", "carioca",
+                 "montagem", "automotivo", "automotive", "mandelao",
+                 "mandelão", "phonk", "rave", "edit", "brasil"},
+        "funky": {"funky", "funk", "groove"}
+    }
+    if query_tokens & {"funk", "funky"}:
+        expanded = set().union(*(funk_aliases.get(token, {token}) for token in query_tokens))
+        if result_tokens & expanded:
+            return True
+
     overlap = len(query_tokens & result_tokens)
     required = 1 if len(query_tokens) == 1 else max(2, int(len(query_tokens) * 0.45 + 0.5))
     return overlap >= required
 
 
 async def search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
-    """Busca únicamente audios descargables con licencias compatibles."""
+    """Busca audios descargables con licencia compatible, ampliando géneros y variantes."""
     from urllib.parse import urlencode
     import aiohttp
 
@@ -159,6 +173,15 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             f'{search_base} instrumental',
         ]
         # No buscar palabras aisladas: reduce resultados ajenos y audiolibros.
+    # Refuerzo de búsquedas para el funk de edits: muchos títulos aparecen
+    # como montagem o automotivo y no contienen literalmente la palabra funk.
+    if re.search(r"(?i)\\bfunk\\b", search_base):
+        funk_terms = [
+            "Brazilian funk", "baile funk", "funk carioca",
+            "montagem", "funk automotivo", "mandelao funk",
+            "Brazilian phonk", "funk edit"
+        ]
+        terms = funk_terms + terms
     terms = list(dict.fromkeys(term for term in terms if term))[:8]
 
     async def get_json(session, url):
@@ -979,8 +1002,8 @@ async def on_message(message: discord.Message) -> None:
 
 @bot.command(name='funk', aliases=['funkreciente', 'funknuevo'])
 async def funk_reciente(ctx: commands.Context) -> None:
-    """Busca audios Funk descargables y los envía directamente al chat."""
-    progress = await ctx.reply("🪩 Buscando audios Funk que pueda enviarte directamente...")
+    """Busca funk brasileño y sonidos usados en edits con licencia compatible."""
+    progress = await ctx.reply("🪩 Buscando baile funk, montagens, automotivos, mandelão y phonk autorizados...")
     async with ctx.typing():
         resultado, audio_items = await safe_search_music("funk")
     view = MusicResultsView(audio_items) if audio_items else None
