@@ -3,3 +3,4 @@ google-genai>=1.0.0
 asyncpg>=0.29.0
 python-dotenv>=1.0.0
 aiohttp>=3.9.0
+free-music-library-mcp>=0.5.0,<0.6.0
