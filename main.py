@@ -273,7 +273,7 @@ async def search_music(query: str) -> str:
             found += 1
 
     if not isinstance(openverse_results, Exception) and openverse_results:
-        lines.append("\\n**Audio con licencias abiertas — Openverse**")
+        lines.append("\n**Audio con licencias abiertas — Openverse**")
         for item in openverse_results:
             title = item.get("title") or "Audio sin título"
             creator = item.get("creator") or "Creador no indicado"
@@ -288,12 +288,12 @@ async def search_music(query: str) -> str:
                 details += f" · [Publicación original]({landing})"
             if license_url:
                 details += f" · [Licencia]({license_url})"
-            details += "\\n  _Comprueba la licencia en la publicación original y atribuye al creador._"
+            details += "\n  _Comprueba la licencia en la publicación original y atribuye al creador._"
             lines.append(details)
             found += 1
     elif isinstance(openverse_results, Exception):
         log.warning("No se pudo consultar Openverse: %s", openverse_results)
-        lines.append("\\n**Openverse:** no pude consultar el catálogo en este momento.")
+        lines.append("\n**Openverse:** no pude consultar el catálogo en este momento.")
 
     if not isinstance(archive_results, Exception) and archive_results:
         lines.append("\n**Archivos de audio compartibles — Internet Archive**")
