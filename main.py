@@ -375,7 +375,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
 
     if isinstance(audius_results, list):
         if audius_results:
-            lines.append("\\n**Audius — catálogo musical y escucha oficial**")
+            lines.append("\n**Audius — catálogo musical y escucha oficial**")
             for track in audius_results:
                 details = [track["artist"]]
                 if track.get("genre"):
@@ -389,10 +389,10 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                 )
                 items.append(track)
         else:
-            lines.append("\\n**Audius:** no encontré coincidencias en su catálogo.")
+            lines.append("\n**Audius:** no encontré coincidencias en su catálogo.")
     else:
         log.warning("Audius falló: %s", audius_results)
-        lines.append("\\n**Audius:** catálogo temporalmente no disponible.")
+        lines.append("\n**Audius:** catálogo temporalmente no disponible.")
 
     if isinstance(catalog_results, list):
         if catalog_results:
