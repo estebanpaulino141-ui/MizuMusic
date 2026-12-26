@@ -121,15 +121,72 @@ async def search_music(query: str) -> str:
         return list(combined.values())
 
     def fetch_archive() -> list[dict]:
-        params = urlencode({
-            "q": f'({query}) AND mediatype:audio',
-            "fl[]": ["identifier", "title", "creator", "licenseurl", "format"],
-            "rows": 12,
-            "page": 1,
-            "output": "json",
-        }, doseq=True)
-        data = get_json(f"https://archive.org/advancedsearch.php?{params}", timeout=10)
-        return data.get("response", {}).get("docs", [])
+        """Busca publicaciones CC/PD y confirma que contienen un archivo de audio real."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        terms = [query, f"{query} remix", f"{query} slowed", f"{query} sped up"]
+        found: dict[str, dict] = {}
+
+        def search_term(term: str) -> list[dict]:
+            params = urlencode({
+                "q": f'({term}) AND mediatype:audio',
+                "fl[]": ["identifier", "title", "creator", "licenseurl", "downloads"],
+                "rows": 30,
+                "page": 1,
+                "output": "json",
+                "sort[]": "downloads desc",
+            }, doseq=True)
+            data = get_json(f"https://archive.org/advancedsearch.php?{params}", timeout=12)
+            return data.get("response", {}).get("docs", [])
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(search_term, term) for term in terms]
+            for future in as_completed(futures):
+                try:
+                    for item in future.result():
+                        identifier = str(item.get("identifier") or "")
+                        license_url = item.get("licenseurl") or ""
+                        if identifier and is_download_license(license_url):
+                            found[identifier] = item
+                except Exception as exc:
+                    log.warning("Búsqueda de Internet Archive omitida: %s", exc)
+
+        candidates = sorted(
+            found.values(),
+            key=lambda item: int(item.get("downloads") or 0),
+            reverse=True,
+        )
+
+        def has_audio_file(item: dict) -> bool:
+            identifier = item["identifier"]
+            try:
+                metadata = get_json(f"https://archive.org/metadata/{identifier}", timeout=10)
+                files = metadata.get("files", [])
+                return any(
+                    str(file.get("name", "")).lower().endswith(
+                        (".mp3", ".ogg", ".oga", ".flac", ".wav")
+                    )
+                    and not file.get("private")
+                    and int(file.get("size") or 0) > 0
+                    for file in files
+                )
+            except Exception as exc:
+                log.warning("No pude verificar los archivos de %s: %s", identifier, exc)
+                return False
+
+        verified = []
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            checks = {executor.submit(has_audio_file, item): item for item in candidates[:30]}
+            for future in as_completed(checks):
+                item = checks[future]
+                try:
+                    if future.result():
+                        verified.append(item)
+                except Exception:
+                    continue
+
+        verified.sort(key=lambda item: int(item.get("downloads") or 0), reverse=True)
+        return verified[:8]
 
     itunes_results, archive_results = await asyncio.gather(
         asyncio.to_thread(fetch_itunes),
@@ -172,21 +229,22 @@ async def search_music(query: str) -> str:
             found += 1
 
     if not isinstance(archive_results, Exception) and archive_results:
-        lines.append("\n**Internet Archive — archivos y versiones compartidas**")
-        for item in archive_results[:8]:
+        lines.append("\n**Archivos de audio compartibles — Internet Archive**")
+        for item in archive_results:
             identifier = item.get("identifier", "")
             title = item.get("title") or identifier
             creator = item.get("creator") or "Creador no indicado"
-            license_url = item.get("licenseurl") or ""
-            downloadable = is_download_license(license_url)
-            status = "DESCARGA DISPONIBLE" if downloadable else "NO DESCARGABLE desde MizuMusic (licencia no compatible o no indicada)"
-            details = f"• **{title}** — {creator} ({status})"
-            if downloadable:
-                details += f"\n  !reproducir {identifier} — poner en cola de voz"
-                details += f"\n  !descargar {identifier} — enviar al chat"
-            details += f"\n  [Abrir publicación](https://archive.org/details/{identifier})"
+            details = f"• **{title}** — {creator} · <DESCARGA DISPONIBLE>"
+            details += f"\n  `!descargar {identifier}` — enviar el audio al chat"
+            details += f"\n  `!reproducir {identifier}` — reproducir en un canal de voz"
+            details += f"\n  [Ver publicación y licencia](https://archive.org/details/{identifier})"
             lines.append(details)
             found += 1
+    elif isinstance(archive_results, Exception):
+        log.warning("No se pudo consultar Internet Archive: %s", archive_results)
+        lines.append("\n**Archivos descargables:** no pude consultar el catálogo en este momento.")
+    else:
+        lines.append("\n**Archivos descargables:** no encontré una versión con licencia compatible y un archivo de audio disponible. Puedes probar con el título y artista exactos o con una variante.");
 
     if not found:
         lines.append("No encontré resultados en estos catálogos. Prueba con el título, artista o una variante.")
