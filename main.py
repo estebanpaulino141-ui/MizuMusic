@@ -478,7 +478,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     if isinstance(library_results, list):
         items.extend(library_results)
         if library_results:
-            lines.append("\n**Free Music Library — archivos con licencia verificada**")
+            lines.append("\n**Free Music Library — archivos con licencia compatible**")
             for item in library_results:
                 duration = item.get("duration")
                 duration_text = f" · {int(float(duration)) // 60}:{int(float(duration)) % 60:02d}" if duration else ""
@@ -561,7 +561,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
 
 async def safe_search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
     try:
-        return await asyncio.wait_for(search_music(query, variants=variants), timeout=12)
+        return await asyncio.wait_for(search_music(query, variants=variants), timeout=25)
     except asyncio.TimeoutError:
         log.warning("La búsqueda musical completa superó el límite para %r.", query)
         return ("La búsqueda está tardando demasiado. Prueba otra vez en unos segundos; los catálogos lentos no deberían bloquear las demás fuentes.", [])
@@ -820,7 +820,8 @@ async def download_music_mcp_audio(item: dict) -> tuple[str, str]:
         async with session.get(audio_url) as response:
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "").lower()
-            if not content_type.startswith("audio/"):
+            suffix_hint = os.path.splitext(urlparse(audio_url).path)[1].lower()
+            if not content_type.startswith("audio/") and suffix_hint not in {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a"}:
                 raise ValueError("La biblioteca no entregó un archivo de audio reconocible.")
             chunks = []
             total = 0
@@ -919,7 +920,10 @@ class MusicLibraryDownloadButton(discord.ui.Button):
             path, filename = await download_music_mcp_audio(self.item)
             attribution = str(self.item.get("attribution") or "").strip()
             if attribution:
-                await interaction.followup.send("🎵 " + attribution[:1800])
+                if len(attribution) <= 1900:
+                    await interaction.followup.send(attribution)
+                else:
+                    await send_long_message(interaction.channel, attribution)
             else:
                 await interaction.followup.send(
                     f"🎵 **{filename}** — {self.item.get('license') or 'Licencia indicada en la ficha'}."
@@ -1317,7 +1321,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
-        'Consulto Apple/iTunes y Audius para encontrar canciones, además de YouTube si configuras YOUTUBE_API_KEY. Openverse e Internet Archive aportan archivos que puedo adjuntar como mensaje de voz cuando su licencia lo permite. Encontrar una canción no significa que tenga permiso para redistribuirla; no extraigo audio protegido de YouTube.'
+        'Consulto Apple/iTunes, Audius y Free Music Library para encontrar canciones y archivos autorizados, además de YouTube si configuras YOUTUBE_API_KEY. Openverse e Internet Archive también aportan archivos que puedo adjuntar como mensaje de voz cuando su licencia lo permite. Encontrar una canción no significa que tenga permiso para redistribuirla; no extraigo audio protegido de YouTube.'
     )
 
 async def main() -> None:
@@ -1332,16 +1336,24 @@ async def main() -> None:
         args=["-m", "music_mcp.server"],
         env=mcp_env,
     )
+    mcp_connected = False
     try:
-        async with stdio_client(server_params) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                music_mcp_session = session
-                log.info("Free Music Library MCP conectado.")
-                try:
-                    await bot.start(DISCORD_TOKEN)
-                finally:
-                    music_mcp_session = None
+        try:
+            async with stdio_client(server_params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    music_mcp_session = session
+                    mcp_connected = True
+                    log.info("Free Music Library MCP conectado.")
+                    try:
+                        await bot.start(DISCORD_TOKEN)
+                    finally:
+                        music_mcp_session = None
+        except Exception:
+            if mcp_connected:
+                raise
+            log.exception("Free Music Library MCP no pudo iniciar; MizuMusic seguirá sin esa fuente.")
+            await bot.start(DISCORD_TOKEN)
     finally:
         if db_pool is not None:
             await db_pool.close()
