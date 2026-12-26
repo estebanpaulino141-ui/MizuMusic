@@ -174,6 +174,22 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
             thumbs = snippet.get("thumbnails") or {}
             thumbnail = ((thumbs.get("high") or {}).get("url") or (thumbs.get("medium") or {}).get("url") or (thumbs.get("default") or {}).get("url") or "")
             results.append({"_provider":"youtube","identifier":video_id,"title":title,"artist":str(snippet.get("channelTitle") or "Canal no indicado"),"url":f"https://www.youtube.com/watch?v={video_id}","thumbnail":thumbnail if thumbnail.startswith("https://") else "","published":str(snippet.get("publishedAt") or "")[:10]})
+        query_tokens = {
+            token.casefold() for token in re.findall(r"[\\w]+", clean_query, flags=re.UNICODE)
+            if len(token) > 1
+        }
+        def relevance(video):
+            title = str(video.get("title") or "").casefold()
+            title_tokens = {
+                token.casefold() for token in re.findall(r"[\\w]+", title, flags=re.UNICODE)
+                if len(token) > 1
+            }
+            overlap = len(query_tokens & title_tokens)
+            coverage = overlap / max(1, len(query_tokens))
+            exact_phrase = int(clean_query.casefold() in title)
+            exact_tokens = int(query_tokens == title_tokens)
+            return (exact_tokens, exact_phrase, coverage, overlap)
+        results.sort(key=relevance, reverse=True)
         return results
 
     async def fetch_archive(session):
@@ -439,17 +455,15 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
 
     if isinstance(youtube_results, list):
         if youtube_results:
-            lines.append("\n**YouTube — vídeos encontrados (miniaturas y enlaces)**")
-            for video in youtube_results:
-                lines.append(f'• **{video["title"]}** — {video["artist"]} · [Ver vídeo]({video["url"]})')
-                items.append(video)
+            lines.append("\\n**YouTube:** encontré vídeos; aparecerán debajo en tarjetas con miniatura y botón para abrirlos.")
+            items.extend(youtube_results)
         else:
-            lines.append("\n**YouTube:** no encontré vídeos para esa búsqueda.")
+            lines.append("\\n**YouTube:** no encontré vídeos para esa búsqueda.")
     elif youtube_results is None:
-        lines.append("\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
+        lines.append("\\n**YouTube:** configura YOUTUBE_API_KEY para activar este catálogo.")
     else:
         log.warning("YouTube Search falló: %s", youtube_results)
-        lines.append("\n**YouTube:** catálogo temporalmente no disponible.")
+        lines.append("\\n**YouTube:** catálogo temporalmente no disponible.")
 
     playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
     if playable_items:
@@ -841,7 +855,7 @@ async def send_youtube_cards(destination, items: list[dict]) -> None:
     for item in videos:
         embed = discord.Embed(title=str(item.get("title") or "Vídeo de YouTube")[:256],url=item["url"],description=f'Canal: {item.get("artist") or "No indicado"}',color=discord.Color.red())
         if item.get("thumbnail"):
-            embed.set_thumbnail(url=item["thumbnail"])
+            embed.set_image(url=item["thumbnail"])
         if item.get("published"):
             embed.set_footer(text=f'Publicado: {item["published"]}')
         embeds.append(embed)
