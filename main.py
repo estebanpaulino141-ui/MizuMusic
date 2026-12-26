@@ -106,11 +106,32 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_read=6)
     headers = {"User-Agent": "MizuMusic/1.2"}
 
+    # Normaliza y amplía la consulta para no depender de una coincidencia exacta.
+    clean_query = re.sub(r"\\s+", " ", query).strip()
+    words = re.findall(r"[\\w]+", clean_query, flags=re.UNICODE)
     if variants:
-        terms = [f'"{query}" remix', f'"{query}" slowed', f'"{query}" sped up',
-                 f'"{query}" edit', f'"{query}" nightcore']
+        terms = [
+            f'"{clean_query}" remix',
+            f'"{clean_query}" slowed',
+            f'"{clean_query}" sped up',
+            f'"{clean_query}" edit',
+            f'"{clean_query}" nightcore',
+            f'{clean_query} funk remix',
+        ]
     else:
-        terms = [query, f"{query} audio"]
+        terms = [
+            clean_query,
+            f"{clean_query} audio",
+            f'"{clean_query}"',
+        ]
+        # En consultas de varias palabras, intenta también combinaciones
+        # menos estrictas para encontrar títulos que incluyan solo parte del nombre.
+        if len(words) >= 2:
+            terms.append(" ".join(words))
+        if len(words) >= 3:
+            terms.extend(words)
+    # Evita repetir consultas equivalentes y limita el número de peticiones.
+    terms = list(dict.fromkeys(term for term in terms if term))[:8]
 
     async def get_json(session, url):
         async with session.get(url, headers=headers) as response:
