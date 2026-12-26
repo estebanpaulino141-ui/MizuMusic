@@ -125,30 +125,40 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_read=6)
     headers = {"User-Agent": "MizuMusic/1.2"}
 
-    # Normaliza y amplía la consulta para no depender de una coincidencia exacta.
+    # Normaliza la consulta y crea búsquedas secundarias para encontrar
+    # versiones autorizadas aunque el título incluya etiquetas de edición.
     clean_query = re.sub(r"\s+", " ", query).strip()
-    words = re.findall(r"[\w]+", clean_query, flags=re.UNICODE)
+    base_query = re.sub(
+        r"(?i)\s*[\[(](?:official|audio|video|lyrics?|visualizer|slowed|sped up|"
+        r"nightcore|remix|edit|version|4k|hd)[^)\]]*[)\]]\s*",
+        " ", clean_query
+    )
+    base_query = re.sub(r"\s+", " ", base_query).strip(" -_")
+    search_base = base_query or clean_query
+    words = re.findall(r"[\w]+", search_base, flags=re.UNICODE)
     if variants:
         terms = [
             f'"{clean_query}" remix',
-            f'"{clean_query}" slowed',
-            f'"{clean_query}" sped up',
-            f'"{clean_query}" edit',
-            f'"{clean_query}" nightcore',
-            f'{clean_query} funk remix',
+            f'"{search_base}" remix',
+            f'"{search_base}" slowed',
+            f'"{search_base}" sped up',
+            f'"{search_base}" nightcore',
+            f'"{search_base}" edit',
+            f'{search_base} cover',
+            f'{search_base} funk remix',
         ]
     else:
         terms = [
             clean_query,
-            f"{clean_query} audio",
-            f'"{clean_query}"',
+            search_base,
+            f'"{search_base}"',
+            f'{search_base} remix',
+            f'{search_base} slowed',
+            f'{search_base} sped up',
+            f'{search_base} cover',
+            f'{search_base} instrumental',
         ]
-        # En consultas de varias palabras, intenta también combinaciones
-        # menos estrictas para encontrar títulos que incluyan solo parte del nombre.
-        if len(words) >= 2:
-            terms.append(" ".join(words))
-        # No buscar cada palabra por separado: eso devuelve audiolibros y archivos aleatorios.
-    # Evita repetir consultas equivalentes y limita el número de peticiones.
+        # No buscar palabras aisladas: reduce resultados ajenos y audiolibros.
     terms = list(dict.fromkeys(term for term in terms if term))[:8]
 
     async def get_json(session, url):
@@ -272,7 +282,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                 if (
                     identifier and allowed
                     and str(item.get("url") or "").startswith("https://")
-                    and music_result_matches(title, creator, clean_query)
+                    and music_result_matches(title, creator, search_base)
                 ):
                     found[identifier] = {
                         "_provider": "openverse",
