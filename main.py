@@ -412,25 +412,45 @@ async def on_message(message: discord.Message) -> None:
     if message.content.startswith(PREFIX):
         return
 
-    # Wake words: Mizu, MizuMusic, música, music, or standalone M.
+    # Detectar llamadas y separar la orden musical del título.
     wake_pattern = r'(?i)\b(?:mizumusic|mizu|música|musica|music|m)\b'
-    if not re.search(wake_pattern, message.content):
+    has_wake = re.search(wake_pattern, message.content) is not None
+    if not has_wake:
         return
 
-    question = re.sub(wake_pattern, '', message.content).strip(' ,.!?¿¡:')
-    if not question:
-        question = '¡Hola! Me has llamado. ¿En qué puedo ayudarte?'
+    question = re.sub(wake_pattern, ' ', message.content)
+    question = re.sub(r'\s+', ' ', question).strip(' ,.!?¿¡:')
 
+    # Las peticiones de audio deben ir al buscador, nunca a Gemini.
     music_intent = re.search(
-        r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|dame|muestra|muéstrame|versiones|variantes|opciones|música|musica|canción|cancion|tema|remix|remixes|slowed|sped up|nightcore|funk|descarga|descargar|la de)\b",
+        r'(?i)\b(?:busca|buscar|encuentra|pon|ponme|reproduce|reproducir|quiero escuchar|'
+        r'quiero oír|mandame|mándame|envíame|enviame|pásame|pasame|dame|'
+        r'audio|canción|cancion|tema|versiones|variantes|remix|remixes|slowed|'
+        r'sped\s*up|nightcore|descarga|descargar)\b',
         question
     )
+
     if music_intent:
+        music_query = question
+        # Quitar verbos de petición y expresiones de entrega, sin borrar
+        # etiquetas que pueden ser parte del título (funk, slowed, sped up, remix).
         music_query = re.sub(
-            r"(?i)\b(busca|buscar|encuentra|pon|reproduce|quiero escuchar|ponme|dame|muestra|muéstrame|música|musica|canción|cancion|tema|versiones|variantes|opciones|la de)\b",
-            " ",
-            question
-        ).strip(" ,.!?¿¡:")
+            r'(?i)\b(?:quiero escuchar|quiero oír|busca|buscar|encuentra|'
+            r'reproduce|reproducir|ponme|pon|mándame|mandame|envíame|enviame|'
+            r'pásame|pasame|dame|descarga|descargar|envía|envia)\b',
+            ' ',
+            music_query
+        )
+        music_query = re.sub(
+            r'(?i)\b(?:una|un|la canción|la cancion|canción|cancion|tema|'
+            r'como audio|en audio|audio|aquí|aqui|por aquí|por aqui|'
+            r'al chat|por el chat|al canal|en el chat|y opciones|opciones|'
+            r'más versiones|mas versiones)\b',
+            ' ',
+            music_query
+        )
+        music_query = re.sub(r'(?i)\bpor favor\b', ' ', music_query)
+        music_query = re.sub(r'\s+', ' ', music_query).strip(' ,.!?¿¡:;-"')
         if not music_query:
             await message.reply(
                 "¡Claro! 🎵 Dime el nombre, artista o alguna pista de la canción. "
