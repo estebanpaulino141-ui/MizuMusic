@@ -1319,6 +1319,11 @@ async def ayuda(ctx: commands.Context) -> None:
         '`!buscar <canción o artista>` — buscar canciones en varios catálogos musicales.\n'
         '`!variantes <canción>` — buscar remixes, slowed, sped up y otras versiones.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
+        '`!play` — reproduce un archivo de audio que adjuntes al mensaje.\n'
+        '`!skip` — salta la pista actual.\n'
+        '`!pause` / `!resume` — pausa o reanuda.\n'
+        '`!queue` — muestra la cola.\n'
+        '`!stop` — detiene y desconecta.\n'
         '`!borrarmemoria` — borrar tu memoria guardada.\n'
         '`!ayuda` — mostrar esta lista.\n\n'
         'Consulto Apple/iTunes, Audius y Free Music Library para encontrar canciones y archivos autorizados, además de YouTube si configuras YOUTUBE_API_KEY. Openverse e Internet Archive también aportan archivos que puedo adjuntar como mensaje de voz cuando su licencia lo permite. Encontrar una canción no significa que tenga permiso para redistribuirla; no extraigo audio protegido de YouTube.'
@@ -1327,6 +1332,8 @@ async def ayuda(ctx: commands.Context) -> None:
 async def main() -> None:
     global music_mcp_session
     await setup_database()
+    await bot.load_extension("music")
+    log.info("Reproductor de canal de voz cargado.")
     # Desactiva la telemetría opcional del servidor MCP.
     mcp_env = dict(os.environ)
     mcp_env["DO_NOT_TRACK"] = "1"
