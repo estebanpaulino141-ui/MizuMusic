@@ -315,7 +315,7 @@ async def search_music(query: str) -> str:
 
     if not found:
         lines.append("No encontré resultados en estos catálogos. Prueba con el título, artista o una variante.")
-    return "\n".join(lines)
+    return "\n".join(lines), (archive_results if isinstance(archive_results, list) else [])
 
 
 def is_download_license(license_url: str) -> bool:
@@ -391,6 +391,49 @@ async def download_archive_audio(identifier: str) -> tuple[str, str]:
             handle.close()
 
     return await asyncio.to_thread(fetch_and_download)
+
+
+class ArchiveDownloadButton(discord.ui.Button):
+    def __init__(self, item: dict):
+        identifier = str(item.get("identifier") or "")
+        title = str(item.get("title") or identifier)
+        super().__init__(
+            label=("🎧 " + title)[:80],
+            style=discord.ButtonStyle.primary,
+            custom_id="mizumusic:download:" + identifier[:70],
+        )
+        self.identifier = identifier
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        path = None
+        try:
+            path, filename = await download_archive_audio(self.identifier)
+            await interaction.followup.send(
+                content=f"🎧 **{filename}** — audio adjunto en este chat.",
+                file=discord.File(path, filename=filename),
+            )
+        except Exception as exc:
+            log.exception("No se pudo enviar el audio seleccionado.")
+            await interaction.followup.send(
+                f"⚠️ No pude enviar ese audio: {exc}",
+                ephemeral=True,
+            )
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    log.warning("No se pudo eliminar el archivo temporal %s", path)
+
+
+class MusicResultsView(discord.ui.View):
+    def __init__(self, items: list[dict]):
+        super().__init__(timeout=1800)
+        for item in items[:25]:
+            identifier = str(item.get("identifier") or "")
+            if identifier:
+                self.add_item(ArchiveDownloadButton(item))
 
 
 # Reproducción en canales de voz: solo archivos con licencia compatible.
@@ -496,7 +539,7 @@ async def ask_gemini(user_id: int, question: str) -> str:
 async def on_ready() -> None:
     log.info('MizuMusic está conectado como %s', bot.user)
 
-async def send_long_message(destination, content: str, *, reply_to=None, suppress_embeds: bool = False) -> None:
+async def send_long_message(destination, content: str, *, reply_to=None, suppress_embeds: bool = False, view=None) -> None:
     """Envía texto en fragmentos que respetan el límite de Discord."""
     limit = 1850
     chunks: list[str] = []
@@ -521,9 +564,9 @@ async def send_long_message(destination, content: str, *, reply_to=None, suppres
         chunks = ["No hay resultados para mostrar."]
     for index, chunk in enumerate(chunks):
         if index == 0 and reply_to is not None:
-            await reply_to.reply(chunk, suppress_embeds=suppress_embeds)
+            await reply_to.reply(chunk, suppress_embeds=suppress_embeds, view=view)
         else:
-            await destination.send(chunk, suppress_embeds=suppress_embeds)
+            await destination.send(chunk, suppress_embeds=suppress_embeds, view=view if index == 0 else None)
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
@@ -582,8 +625,9 @@ async def on_message(message: discord.Message) -> None:
             )
             return
         async with message.channel.typing():
-            result = await search_music(music_query)
-        await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True)
+            result, audio_items = await search_music(music_query)
+        view = MusicResultsView(audio_items) if audio_items else None
+        await send_long_message(message.channel, result, reply_to=message, suppress_embeds=True, view=view)
         return
 
     if len(question) > 4000:
@@ -608,8 +652,9 @@ async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
         await ctx.reply("La búsqueda es demasiado larga; prueba con menos texto.")
         return
     async with ctx.typing():
-        resultado = await search_music(consulta)
-    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True)
+        resultado, audio_items = await search_music(consulta)
+    view = MusicResultsView(audio_items) if audio_items else None
+    await send_long_message(ctx.channel, resultado, reply_to=ctx.message, suppress_embeds=True, view=view)
 
 
 @bot.command(name='variantes', aliases=['remixes', 'versiones'])
