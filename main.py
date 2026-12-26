@@ -211,38 +211,38 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     if isinstance(openverse_results, list):
         items.extend(openverse_results)
         if openverse_results:
-            lines.append("\\n**Openverse — audios con licencia compatible**")
+            lines.append("\n**Openverse — audios con licencia compatible**")
             for item in openverse_results:
                 lines.append(
                     f"• **{item['title']}** — {item['creator']} · "
                     f"CC {item['license'].upper()} · botón para enviar el audio al chat."
                 )
         else:
-            lines.append("\\n**Openverse:** no encontré audios descargables con licencia compatible.")
+            lines.append("\n**Openverse:** no encontré audios descargables con licencia compatible.")
     else:
         log.warning("Openverse falló: %s", openverse_results)
-        lines.append("\\n**Openverse:** catálogo temporalmente no disponible.")
+        lines.append("\n**Openverse:** catálogo temporalmente no disponible.")
 
     if isinstance(archive_results, list):
         items.extend(archive_results)
         if archive_results:
-            lines.append("\\n**Internet Archive — archivos verificados**")
+            lines.append("\n**Internet Archive — archivos verificados**")
             for item in archive_results:
                 lines.append(
                     f"• **{item.get('title') or item.get('identifier')}** — "
                     f"{item.get('creator') or 'Creador no indicado'} · botón para enviar el audio al chat."
                 )
         else:
-            lines.append("\\n**Internet Archive:** no encontré publicaciones descargables con licencia compatible.")
+            lines.append("\n**Internet Archive:** no encontré publicaciones descargables con licencia compatible.")
     else:
         log.warning("Internet Archive falló: %s", archive_results)
-        lines.append("\\n**Internet Archive:** catálogo temporalmente no disponible.")
+        lines.append("\n**Internet Archive:** catálogo temporalmente no disponible.")
 
     if items:
-        lines.append("\\nPulsa el botón del audio que quieras recibir como archivo adjunto en Discord.")
+        lines.append("\nPulsa el botón del audio que quieras recibir como archivo adjunto en Discord.")
     else:
-        lines.append("\\nNo encontré archivos que pueda descargar y compartir legalmente para esa búsqueda.")
-    return "\\n".join(lines), items
+        lines.append("\nNo encontré archivos que pueda descargar y compartir legalmente para esa búsqueda.")
+    return "\n".join(lines), items
 
 
 async def safe_search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
