@@ -306,7 +306,8 @@ def is_download_license(license_url: str) -> bool:
     return name in {"by", "by-sa"}
 
 
-async def download_archive_audio(identifier: str) -> tuple[str, str]:    """Descarga un archivo de Internet Archive solo si sus metadatos declaran licencia permitida."""
+async def download_archive_audio(identifier: str) -> tuple[str, str]:
+    """Descarga un archivo de Internet Archive solo si sus metadatos declaran licencia permitida."""
     import tempfile
     from urllib.parse import quote
     from urllib.request import Request, urlopen
