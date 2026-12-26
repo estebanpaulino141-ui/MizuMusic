@@ -315,9 +315,24 @@ async def download_archive_audio(identifier: str) -> tuple[str, str]:
         audio_url = f"https://archive.org/download/{quote(identifier)}/{quote(filename)}"
         audio_request = Request(audio_url, headers={"User-Agent": "MizuMusic/1.0"})
         with urlopen(audio_request, timeout=45) as response:
-            data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise OverflowError("El archivo supera el límite de tamaño configurado.")
+            chunks = []
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError("El archivo supera el límite de tamaño configurado.")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            declared_length = response.headers.get("Content-Length")
+        if len(data) < 256:
+            raise ValueError("Internet Archive devolvió un archivo vacío o incompleto.")
+        if declared_length and declared_length.isdigit() and len(data) != int(declared_length):
+            raise ValueError("La descarga de Internet Archive quedó incompleta; inténtalo otra vez.")
+        if len(data) != size:
+            raise ValueError("El tamaño descargado no coincide con los metadatos del audio; archivo incompleto.")
 
         suffix = os.path.splitext(filename)[1].lower() or ".mp3"
         handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -503,9 +518,19 @@ async def download_openverse_audio(item: dict) -> tuple[str, str]:
                 for ext in (".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a")
             )):
                 raise ValueError("El servidor no entregó un archivo de audio reconocible.")
-            data = await response.content.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise OverflowError(f"El audio supera el límite de {max_bytes // (1024 * 1024)} MB.")
+            chunks = []
+            total = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError(f"El audio supera el límite de {max_bytes // (1024 * 1024)} MB.")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            declared_length = response.headers.get("Content-Length")
+            if len(data) < 256:
+                raise ValueError("Openverse devolvió un archivo vacío o demasiado pequeño.")
+            if declared_length and declared_length.isdigit() and len(data) != int(declared_length):
+                raise ValueError("La descarga de Openverse quedó incompleta; inténtalo otra vez.")
 
     title = re.sub(r'[\\/:*?"<>|]+', "_", str(item.get("title") or "audio"))[:70].strip(" ._") or "audio"
     extension = next((ext for ext in (".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a")
