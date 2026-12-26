@@ -1056,6 +1056,60 @@ async def on_message(message: discord.Message) -> None:
         await message.reply(answer[start:start + 1900] if start == 0 else answer[start:start + 1900])
 
 
+@bot.command(name='funk', aliases=['funkreciente', 'funknuevo'])
+async def funk_reciente(ctx: commands.Context) -> None:
+    """Muestra los lanzamientos Funk más recientes disponibles en Audius."""
+    import aiohttp
+    from urllib.parse import urlencode
+
+    progress = await ctx.reply("🪩 Buscando los Funk más recientes en Audius...")
+    timeout = aiohttp.ClientTimeout(total=12, connect=4, sock_read=8)
+    params = urlencode({
+        "genre": "Funk",
+        "sort_method": "recent",
+        "limit": 12,
+        "only_downloadable": "true",
+    })
+    url = f"https://discoveryprovider.audius.co/v1/tracks/search?{params}"
+    request_headers = {"User-Agent": "MizuMusic/1.2"}
+    api_key = os.getenv("AUDIUS_API_KEY")
+    if api_key:
+        request_headers["x-api-key"] = api_key
+
+    try:
+        async with ctx.typing():
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=request_headers) as response:
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
+        tracks = payload.get("data", [])
+        lines = [
+            "🪩 **Funk reciente — Audius**",
+            "Ordenado por publicaciones recientes; solo pistas marcadas como descargables."
+        ]
+        count = 0
+        for track in tracks:
+            title = str(track.get("title") or "Sin título").strip()
+            user = track.get("user") or {}
+            artist = str(user.get("name") or user.get("handle") or "Artista no indicado").strip()
+            permalink = str(track.get("permalink") or "").strip()
+            if permalink.startswith("/"):
+                permalink = "https://audius.co" + permalink
+            if not permalink.startswith("https://audius.co/"):
+                continue
+            date = str(track.get("release_date") or track.get("releaseDate") or "")[:10]
+            details = f" — {artist}"
+            if date:
+                details += f" · {date}"
+            lines.append(f"• **{title}**{details}\n[Escuchar / ver descarga en Audius]({permalink})")
+            count += 1
+        if not count:
+            lines.append("No aparecieron pistas Funk descargables en esta consulta. Prueba de nuevo más tarde.")
+        await progress.edit(content="\n".join(lines)[:1900])
+    except Exception:
+        log.exception("No se pudo consultar el catálogo Funk reciente de Audius.")
+        await progress.edit(content="⚠️ Audius no respondió ahora mismo. Inténtalo de nuevo en un momento.")
+
 @bot.command(name='buscar', aliases=['cancion', 'musica'])
 async def buscar_cancion(ctx: commands.Context, *, consulta: str) -> None:
     if len(consulta) > 250:
@@ -1160,6 +1214,7 @@ async def ayuda(ctx: commands.Context) -> None:
         '**Comandos de MizuMusic**\n'
         '`!hola` — comprobar que estoy conectado.\n'
         '`!pregunta <texto>` — hablar con la IA.\n'
+        '`!funk` — ver los lanzamientos Funk recientes disponibles en Audius.\n'
         '`!buscar <canción o artista>` — encontrar audios descargables y enviarlos al chat.\n'
         '`!variantes <canción>` — buscar variantes descargables con licencia compatible.\n'
         '`!descargar <identificador>` — enviar al chat un audio con licencia compatible.\n'
