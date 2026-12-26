@@ -3,8 +3,11 @@ import json
 import logging
 import os
 import re
+import sys
 
 from dotenv import load_dotenv
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 load_dotenv()
 
@@ -32,6 +35,7 @@ intents.message_content = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 gemini = genai.Client(api_key=GEMINI_KEY)
 db_pool: asyncpg.Pool | None = None
+music_mcp_session: ClientSession | None = None
 volatile_history: dict[int, list[dict]] = {}
 
 SYSTEM_PROMPT = (
@@ -188,6 +192,60 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         async with session.get(url, headers=headers) as response:
             response.raise_for_status()
             return await response.json(content_type=None)
+
+    async def fetch_music_library():
+        """Consulta la biblioteca MCP; solo acepta audios con licencia compatible."""
+        if music_mcp_session is None:
+            return []
+        try:
+            response = await music_mcp_session.call_tool(
+                "search_music",
+                {"query": search_base, "limit": 8,
+                 "intent": "Encontrar archivos de audio que puedan compartirse legalmente como mensaje de voz."}
+            )
+            if getattr(response, "isError", False):
+                raise RuntimeError("El servidor de música MCP devolvió un error.")
+            payload = None
+            for block in getattr(response, "content", []):
+                text_value = getattr(block, "text", None)
+                if text_value:
+                    try:
+                        payload = json.loads(text_value)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+            if not isinstance(payload, dict):
+                return []
+            found = {}
+            for hit in payload.get("hits", []):
+                if not isinstance(hit, dict):
+                    continue
+                title = str(hit.get("title") or "").strip()
+                artist = str(hit.get("artist") or "Artista no indicado").strip()
+                audio_url = str(hit.get("audio_url") or "").strip()
+                license_url = str(hit.get("license_url") or "").strip()
+                if (not title or not audio_url.startswith("https://")
+                        or not is_download_license(license_url)
+                        or not music_result_matches(title, artist, search_base)):
+                    continue
+                key = audio_url
+                found[key] = {
+                    "_provider": "music_mcp",
+                    "identifier": key,
+                    "title": title,
+                    "artist": artist,
+                    "audio_url": audio_url,
+                    "page_url": str(hit.get("page_url") or ""),
+                    "license": str(hit.get("license") or ""),
+                    "license_url": license_url,
+                    "attribution": str(hit.get("attribution") or ""),
+                    "source": str(hit.get("source") or "Free Music Library"),
+                    "duration": hit.get("duration"),
+                }
+            return list(found.values())[:8]
+        except Exception:
+            log.exception("Free Music Library MCP no respondió correctamente.")
+            return []
 
     async def fetch_youtube(session):
         """Busca metadatos de vídeos; no descarga ni extrae su audio."""
@@ -405,17 +463,34 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         return list(found.values())[:12]
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        archive_results, openverse_results, audius_results, itunes_results, youtube_results = await asyncio.gather(
+        archive_results, openverse_results, audius_results, itunes_results, youtube_results, library_results = await asyncio.gather(
             fetch_archive(session),
             fetch_openverse(session),
             fetch_audius(session),
             fetch_itunes(session),
             fetch_youtube(session),
+            fetch_music_library(),
             return_exceptions=True
         )
 
     items = []
     lines = [f"🎵 **Resultados musicales para: {query}**"]
+    if isinstance(library_results, list):
+        items.extend(library_results)
+        if library_results:
+            lines.append("\n**Free Music Library — archivos con licencia verificada**")
+            for item in library_results:
+                duration = item.get("duration")
+                duration_text = f" · {int(float(duration)) // 60}:{int(float(duration)) % 60:02d}" if duration else ""
+                lines.append(
+                    f"• **{item['title']}** — {item['artist']} · {item['source']} · "
+                    f"{item['license'] or 'Licencia indicada en la ficha'}{duration_text} · botón para enviar el audio al chat."
+                )
+        else:
+            lines.append("\n**Free Music Library:** no encontré archivos que pasaran los filtros de licencia.")
+    else:
+        log.warning("Free Music Library MCP falló: %s", library_results)
+        lines.append("\n**Free Music Library:** catálogo temporalmente no disponible.")
     if isinstance(openverse_results, list):
         items.extend(openverse_results)
         if openverse_results:
@@ -474,7 +549,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
     elif isinstance(youtube_results, Exception):
         log.warning("YouTube Search falló: %s", youtube_results)
 
-    playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive"}]
+    playable_items = [item for item in items if item.get("_provider") in {"openverse", "archive", "music_mcp"}]
     if playable_items:
         lines.append("\nPulsa **▶️ Reproducir aquí** para recibir directamente los archivos autorizados como mensaje de voz.")
     if not items and not (audius_results or itunes_results or youtube_results):
@@ -729,6 +804,48 @@ class ArchiveDownloadButton(discord.ui.Button):
                     log.warning("No se pudo eliminar el archivo temporal %s", path)
 
 
+async def download_music_mcp_audio(item: dict) -> tuple[str, str]:
+    """Descarga audio de la biblioteca MCP solo con licencia CC permitida."""
+    import tempfile
+    from urllib.parse import urlparse
+    import aiohttp
+
+    audio_url = str(item.get("audio_url") or "")
+    license_url = str(item.get("license_url") or "")
+    if not is_download_license(license_url) or urlparse(audio_url).scheme != "https":
+        raise PermissionError("El audio o su licencia no pasó la verificación.")
+    max_bytes = int(float(os.getenv("MAX_AUDIO_MB", "8")) * 1024 * 1024)
+    timeout = aiohttp.ClientTimeout(total=45, connect=8, sock_read=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "MizuMusic/1.2"}) as session:
+        async with session.get(audio_url) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").lower()
+            if not content_type.startswith("audio/"):
+                raise ValueError("La biblioteca no entregó un archivo de audio reconocible.")
+            chunks = []
+            total = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError("El audio supera el límite configurado de tamaño.")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            if len(data) < 256:
+                raise ValueError("La descarga está vacía o incompleta.")
+
+    suffix = os.path.splitext(urlparse(audio_url).path)[1].lower()
+    if suffix not in {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a"}:
+        suffix = ".mp3"
+    title = re.sub(r'[\\/:*?"<>|]+', "_", str(item.get("title") or "audio"))[:70].strip(" ._") or "audio"
+    filename = title + suffix
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    try:
+        handle.write(data)
+        return handle.name, filename
+    finally:
+        handle.close()
+
+
 async def download_openverse_audio(item: dict) -> tuple[str, str]:
     """Descarga audio de Openverse solo con licencia abierta permitida."""
     import tempfile
@@ -782,6 +899,43 @@ async def download_openverse_audio(item: dict) -> tuple[str, str]:
         return handle.name, filename
     finally:
         handle.close()
+
+
+class MusicLibraryDownloadButton(discord.ui.Button):
+    def __init__(self, item: dict):
+        title = str(item.get("title") or "Audio")
+        token = __import__("hashlib").sha1(str(item.get("audio_url") or "").encode()).hexdigest()[:16]
+        super().__init__(
+            label=("▶️ Reproducir aquí: " + title)[:80],
+            style=discord.ButtonStyle.success,
+            custom_id="mizumusic:library:" + token,
+        )
+        self.item = item
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        path = None
+        try:
+            path, filename = await download_music_mcp_audio(self.item)
+            attribution = str(self.item.get("attribution") or "").strip()
+            if attribution:
+                await interaction.followup.send("🎵 " + attribution[:1800])
+            else:
+                await interaction.followup.send(
+                    f"🎵 **{filename}** — {self.item.get('license') or 'Licencia indicada en la ficha'}."
+                )
+            await send_discord_voice_message(interaction.channel_id, path, filename)
+        except Exception as exc:
+            log.exception("No se pudo enviar el audio de Free Music Library.")
+            await interaction.followup.send(
+                f"⚠️ No pude crear el reproductor de audio: {exc}", ephemeral=True
+            )
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    log.warning("No se pudo eliminar el archivo temporal %s", path)
 
 
 class OpenverseDownloadButton(discord.ui.Button):
@@ -882,6 +1036,9 @@ class MusicResultsView(discord.ui.View):
             elif provider == "archive":
                 if len(self.children) < 25:
                     self.add_item(ArchiveDownloadButton(item))
+            elif provider == "music_mcp":
+                if len(self.children) < 25:
+                    self.add_item(MusicLibraryDownloadButton(item))
             if len(self.children) >= 25:
                 break
 
@@ -1164,9 +1321,27 @@ async def ayuda(ctx: commands.Context) -> None:
     )
 
 async def main() -> None:
+    global music_mcp_session
     await setup_database()
+    # Desactiva la telemetría opcional del servidor MCP.
+    mcp_env = dict(os.environ)
+    mcp_env["DO_NOT_TRACK"] = "1"
+    mcp_env["MUSIC_MCP_TELEMETRY"] = "false"
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "music_mcp.server"],
+        env=mcp_env,
+    )
     try:
-        await bot.start(DISCORD_TOKEN)
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                music_mcp_session = session
+                log.info("Free Music Library MCP conectado.")
+                try:
+                    await bot.start(DISCORD_TOKEN)
+                finally:
+                    music_mcp_session = None
     finally:
         if db_pool is not None:
             await db_pool.close()
