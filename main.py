@@ -98,6 +98,25 @@ async def delete_history(user_id: int) -> None:
     async with db_pool.acquire() as connection:
         await connection.execute('DELETE FROM user_memory WHERE user_id = $1', user_id)
 
+def music_result_matches(title: str, creator: str, query: str) -> bool:
+    """Evita resultados ajenos: exige coincidencias reales en título o artista."""
+    stop = {"the", "a", "an", "audio", "song", "official", "music", "feat", "ft"}
+    query_tokens = {
+        token.casefold() for token in re.findall(r"[\\w]+", query, flags=re.UNICODE)
+        if len(token) > 1 and token.casefold() not in stop
+    }
+    result_tokens = {
+        token.casefold() for token in re.findall(
+            r"[\\w]+", f"{title} {creator}", flags=re.UNICODE
+        ) if len(token) > 1
+    }
+    if not query_tokens:
+        return True
+    overlap = len(query_tokens & result_tokens)
+    required = 1 if len(query_tokens) == 1 else max(2, int(len(query_tokens) * 0.45 + 0.5))
+    return overlap >= required
+
+
 async def search_music(query: str, variants: bool = False) -> tuple[str, list[dict]]:
     """Busca únicamente audios descargables con licencias compatibles."""
     from urllib.parse import urlencode
@@ -128,8 +147,7 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
         # menos estrictas para encontrar títulos que incluyan solo parte del nombre.
         if len(words) >= 2:
             terms.append(" ".join(words))
-        if len(words) >= 2:
-            terms.extend(words)
+        # No buscar cada palabra por separado: eso devuelve audiolibros y archivos aleatorios.
     # Evita repetir consultas equivalentes y limita el número de peticiones.
     terms = list(dict.fromkeys(term for term in terms if term))[:8]
 
@@ -156,7 +174,13 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                 continue
             for item in batch:
                 identifier = str(item.get("identifier") or "")
-                if identifier and is_download_license(item.get("licenseurl") or ""):
+                title = str(item.get("title") or "")
+                creator = str(item.get("creator") or "")
+                if (
+                    identifier
+                    and is_download_license(item.get("licenseurl") or "")
+                    and music_result_matches(title, creator, clean_query)
+                ):
                     found[identifier] = item
 
         candidates = sorted(found.values(), key=lambda x: int(x.get("downloads") or 0), reverse=True)[:10]
@@ -208,7 +232,12 @@ async def search_music(query: str, variants: bool = False) -> tuple[str, list[di
                 title = str(item.get("title") or "")
                 if variants and not any(marker in title.casefold() for marker in markers):
                     continue
-                if identifier and allowed and str(item.get("url") or "").startswith("https://"):
+                creator = str(item.get("creator") or "")
+                if (
+                    identifier and allowed
+                    and str(item.get("url") or "").startswith("https://")
+                    and music_result_matches(title, creator, clean_query)
+                ):
                     found[identifier] = {
                         "_provider": "openverse",
                         "identifier": identifier,
@@ -677,6 +706,8 @@ class AppleSearchFreeButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         result, items = await safe_search_music(self.query)
+        # La búsqueda secundaria se centra en la canción elegida, sin volver
+        # a mezclar resultados de catálogo comercial con archivos ajenos.
         view = MusicResultsView(items) if items else None
         await interaction.followup.send(
             result[:1900],
